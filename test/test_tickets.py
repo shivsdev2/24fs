@@ -1,0 +1,256 @@
+"""Tests for tickets, the message hook, idle timers and the flush loops."""
+
+from __future__ import annotations
+
+import asyncio
+import types
+
+import pytest
+
+import baba
+from fakes import FakeChannel, FakeGuild, FakeMember, make_interaction
+
+
+class FakeTask:
+    def __init__(self):
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class FakeMessage:
+    def __init__(self, author, channel, content="hello", guild=None):
+        self.author = author
+        self.channel = channel
+        self.guild = guild or channel.guild
+        self.content = content
+        self.id = 4242
+        self.deleted = False
+        self.replies: list = []
+
+    async def delete(self):
+        self.deleted = True
+        return True
+
+
+@pytest.fixture
+def hooked(monkeypatch):
+    """Stop on_message from touching logs, Discord or XP config."""
+    async def _noop(*args, **kwargs):
+        return None
+
+    processed = []
+
+    async def _process(message):
+        processed.append(message)
+
+    monkeypatch.setattr(baba, "log_message_full", _noop)
+    monkeypatch.setattr(baba, "log_to_server_archive", _noop)
+    monkeypatch.setattr(baba.bot, "process_commands", _process)
+
+    baba.config["xp_allowed_channels"] = []
+    baba.config["blacklisted_channels"] = []
+    baba.config["blacklisted_roles"] = []
+    baba.config["xp_cooldown_ms"] = 0
+    baba.config["xp_per_message_min"] = 10
+    baba.config["xp_per_message_max"] = 10
+    baba.config["xp_multiplier_channels"] = {}
+    baba.config["xp_multiplier_roles"] = {}
+    return processed
+
+
+def _open_ticket(stage):
+    ticket = {
+        "user_id": 42, "purpose": "Flight Training", "status": "open",
+        "stage": stage, "created_at": "2026-12-14T00:00:00+00:00",
+        "last_instructor_ping": None, "mode": "training",
+    }
+    baba.tickets_data["501"] = ticket
+    return ticket
+
+
+def _channel_with_message(author_id=42):
+    guild = FakeGuild()
+    channel = FakeChannel(501, "training-5", guild=guild)
+    guild.channels.append(channel)
+    author = FakeMember(author_id, "trainee", guild=guild)
+    guild.members.append(author)
+    return channel, FakeMessage(author, channel)
+
+
+# ---------------------------------------------------------------------------
+# Idle timer: creator reply
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stage", ["waiting", "training", None])
+async def test_creator_reply_stops_idle_timer_in_any_stage(hooked, stage):
+    channel, message = _channel_with_message()
+    _open_ticket(stage)
+    task = FakeTask()
+    baba.idle_tickets[501] = {"task": task, "staff_mention": "<@9>", "staff_id": 9}
+    baba.idle_state["501"] = {"staff_mention": "<@9>"}
+
+    await baba.on_message(message)
+
+    assert task.cancelled is True
+    assert 501 not in baba.idle_tickets
+    assert "501" not in baba.idle_state
+    assert channel.sent, "reply notice was not posted"
+    assert "Creator Has Replied" in channel.sent[0]["embed"].title
+
+
+async def test_non_creator_reply_keeps_idle_timer(hooked):
+    channel, message = _channel_with_message(author_id=7)
+    _open_ticket("training")
+    task = FakeTask()
+    baba.idle_tickets[501] = {"task": task, "staff_mention": "<@9>"}
+
+    await baba.on_message(message)
+
+    assert task.cancelled is False
+    assert 501 in baba.idle_tickets
+
+
+async def test_reply_without_ticket_does_nothing(hooked):
+    channel, message = _channel_with_message()
+    task = FakeTask()
+    baba.idle_tickets[501] = {"task": task, "staff_mention": "<@9>"}
+
+    await baba.on_message(message)
+
+    assert task.cancelled is False
+    assert 501 in baba.idle_tickets
+
+
+# ---------------------------------------------------------------------------
+# XP on message
+# ---------------------------------------------------------------------------
+
+async def test_on_message_awards_xp_and_marks_dirty(hooked):
+    channel, message = _channel_with_message(author_id=42)
+    baba.tickets_data.clear()
+
+    await baba.on_message(message)
+
+    user = baba.levels_data["42"]
+    assert user["xp"] == 10
+    assert baba._levels_dirty is True
+    assert hooked, "commands were not processed"
+
+
+async def test_on_message_respects_cooldown(hooked):
+    channel, message = _channel_with_message(author_id=42)
+    baba.levels_data["42"] = {"xp": 0, "level": 0, "last_message": 9e15}
+
+    await baba.on_message(message)
+
+    assert baba.levels_data["42"]["xp"] == 0
+
+
+async def test_on_message_skips_blacklisted_role(hooked):
+    channel, message = _channel_with_message(author_id=42)
+    message.author.roles = [types.SimpleNamespace(id=777, name="muted")]
+    baba.config["blacklisted_roles"] = [777]
+
+    await baba.on_message(message)
+
+    assert baba.levels_data.get("42") is None
+
+
+# ---------------------------------------------------------------------------
+# Profanity filter
+# ---------------------------------------------------------------------------
+
+async def test_profanity_deletes_message_and_stops(hooked, monkeypatch):
+    channel, message = _channel_with_message(author_id=42)
+    monkeypatch.setattr(baba, "PROFANITY_CHANNELS", {501})
+    monkeypatch.setattr(baba, "BLOCKED_SINGLE", {"badword"})
+    monkeypatch.setattr(baba, "BLOCKED_PHRASES", [])
+    message.content = "you badword"
+
+    await baba.on_message(message)
+
+    assert message.deleted is True
+    assert channel.sent, "no warning was sent"
+    assert hooked == [], "commands should not run for a deleted message"
+    assert baba.swear_data["42"]["total_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Restore idle timers after restart
+# ---------------------------------------------------------------------------
+
+async def test_restore_idle_timers_drops_bad_entries(monkeypatch, guild):
+    good = FakeChannel(501, "training-5", guild=guild)
+    guild.channels.append(good)
+    _open_ticket("training")
+    monkeypatch.setattr(baba.bot, "get_guild", lambda gid: guild if gid == 999 else None)
+
+    now = baba.datetime.now(baba.timezone.utc).timestamp()
+    baba.idle_state.update({
+        "501": {"guild_id": 999, "marked_at": now, "staff_id": 9,
+                "staff_mention": "<@9>", "creator_id": 42},
+        "502": {"guild_id": 999},                       # incomplete
+        "503": {"guild_id": 123, "marked_at": now, "staff_id": 9,
+                "staff_mention": "<@9>", "creator_id": 42},  # unknown guild
+    })
+
+    await baba.restore_idle_timers()
+
+    assert 501 in baba.idle_tickets
+    assert "502" not in baba.idle_state
+    assert "503" not in baba.idle_state
+    baba.idle_tickets[501]["task"].cancel()
+
+
+async def test_restore_without_state_returns_early():
+    await baba.restore_idle_timers()
+    assert baba.idle_tickets == {}
+
+
+# ---------------------------------------------------------------------------
+# Log flushing
+# ---------------------------------------------------------------------------
+
+async def test_flush_message_logs_writes_once(monkeypatch):
+    calls = []
+
+    async def fake_save(path, data):
+        calls.append(path)
+
+    monkeypatch.setattr(baba, "save_json", fake_save)
+
+    await baba.flush_message_logs()
+    assert calls == []
+
+    baba._message_logs_dirty = True
+    await baba.flush_message_logs()
+    assert calls == [baba.MESSAGE_LOG_FILE]
+    assert baba._message_logs_dirty is False
+
+
+def _rich_message():
+    from datetime import datetime, timezone
+
+    author = types.SimpleNamespace(
+        id=2, name="bob", display_name="Bob", global_name=None, discriminator="0000",
+        bot=False, system=False, avatar=None, created_at=datetime.now(timezone.utc),
+    )
+    channel = types.SimpleNamespace(id=501, name="training-5")
+    return types.SimpleNamespace(
+        id=4242, channel=channel, author=author, content="hello", clean_content="hello",
+        jump_url="https://discord.com/x", created_at=datetime.now(timezone.utc),
+        edited_at=None, mention_everyone=False, mentions=[], role_mentions=[],
+        attachments=[], embeds=[], stickers=[], reactions=[], reference=None,
+        flags=types.SimpleNamespace(value=0), type="default", webhook_id=None,
+        application_id=None, activity=None, interaction=None,
+    )
+
+
+def test_build_log_entry_keeps_basic_fields():
+    entry = baba._build_log_entry(_rich_message())
+    assert entry["author"]["id"] == 2
+    assert entry["content"] == "hello"
+    assert entry["channel_name"] == "training-5"
+    assert entry["message_id"] == 4242
