@@ -254,3 +254,53 @@ def test_build_log_entry_keeps_basic_fields():
     assert entry["content"] == "hello"
     assert entry["channel_name"] == "training-5"
     assert entry["message_id"] == 4242
+
+
+async def test_clear_idle_state_removes_and_saves(monkeypatch):
+    calls = []
+
+    async def fake_save(path, data):
+        calls.append(path)
+
+    monkeypatch.setattr(main, "save_json", fake_save)
+    main.idle_state["501"] = {"x": 1}
+    await main._clear_idle_state(501)
+    assert "501" not in main.idle_state
+    assert calls == [main.IDLE_STATE_FILE]
+    await main._clear_idle_state(501)
+    assert calls == [main.IDLE_STATE_FILE]
+
+
+async def test_restore_idle_timers_waits_only_remaining_time(monkeypatch, guild):
+    channel = FakeChannel(501, "training-5", guild=guild)
+    guild.channels.append(channel)
+    _open_ticket("training")
+    monkeypatch.setattr(main.bot, "get_guild", lambda gid: guild if gid == 999 else None)
+
+    calls = []
+
+    async def fake_close(ch, staff, creator, wait_seconds=86_400):
+        calls.append(wait_seconds)
+
+    monkeypatch.setattr(main, "idle_auto_close", fake_close)
+    now = main.datetime.now(main.timezone.utc).timestamp()
+    main.idle_state["501"] = {
+        "guild_id": 999, "marked_at": now - 3600, "staff_id": 9,
+        "staff_mention": "<@9>", "creator_id": 42,
+    }
+    await main.restore_idle_timers()
+
+    assert len(calls) == 1
+    assert 86_400 - 3700 < calls[0] < 86_400 - 3500
+
+
+async def test_on_message_ignores_direct_messages(monkeypatch):
+    from fakes import FakeMessage
+
+    msg = FakeMessage(content="hello")
+    msg.author = types.SimpleNamespace(id=42, bot=False, roles=[])
+    msg.channel = types.SimpleNamespace(id=1)  # DM: no name, no guild
+    msg.guild = None
+
+    await main.on_message(msg)
+    assert main.levels_data == {}

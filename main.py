@@ -840,9 +840,11 @@ async def idle_auto_close(
     channel: discord.TextChannel,
     staff_member: discord.Member,
     creator,
+    wait_seconds: float = 86_400,
 ) -> None:
     try:
-        await asyncio.sleep(86_400)
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
     except asyncio.CancelledError:
         return
 
@@ -936,7 +938,7 @@ async def check_training_response(channel: discord.TextChannel, instructor_roles
     has_response = False
     try:
         async for msg in channel.history(limit=100, after=last_ping_time):
-            if any(any(r.id == rid for r in msg.author.roles) for rid in instructor_role_ids):
+            if any(any(r.id == rid for r in getattr(msg.author, "roles", [])) for rid in instructor_role_ids):
                 has_response = True
                 break
     except Exception:
@@ -958,6 +960,15 @@ async def check_training_response(channel: discord.TextChannel, instructor_roles
         )
     else:
         training_reminder_tasks.pop(channel.id, None)
+
+
+async def _clear_idle_state(channel_id: int) -> None:
+    """Drop a channel from the saved idle state and save it, if it was there."""
+    if str(channel_id) not in idle_state:
+        return
+    async with _idle_state_lock:
+        idle_state.pop(str(channel_id), None)
+        await save_json(IDLE_STATE_FILE, idle_state)
 
 
 # ============================================================================
@@ -1203,6 +1214,7 @@ class TicketControls(discord.ui.View):
                 force_close_presses.pop(ch_id, None)
                 entry = idle_tickets.pop(ch_id, None)
                 if entry: entry["task"].cancel()
+                await _clear_idle_state(ch_id)
 
                 transcript_path = await build_transcript_file(interaction.channel)
                 async with _tickets_lock:
@@ -1303,6 +1315,7 @@ class TicketFeedbackModal(discord.ui.Modal, title="Ticket Feedback"):
 
         entry = idle_tickets.pop(self.channel.id, None)
         if entry: entry["task"].cancel()
+        await _clear_idle_state(self.channel.id)
 
         await interaction.response.send_message("✅ Thanks! Ticket closes in 5 seconds.")
         transcript_path = await build_transcript_file(self.channel)
@@ -1768,16 +1781,8 @@ async def restore_idle_timers():
                         self.mention = mention
                 staff_member = FakeStaff(data["staff_mention"], data["staff_mention"])
 
-            async def delayed_idle_close(ch, staff, creator_member, remaining_secs):
-                try:
-                    await asyncio.sleep(remaining_secs)
-                except asyncio.CancelledError:
-                    return
-                if ch.id not in idle_tickets:
-                    return
-                await idle_auto_close(ch, staff, creator_member)
-
-            task = asyncio.create_task(delayed_idle_close(channel, staff_member, creator, remaining))
+            # Wait only the time that is left; idle_auto_close must not sleep again.
+            task = asyncio.create_task(idle_auto_close(channel, staff_member, creator, remaining))
             idle_tickets[ch_id] = {
                 "task":          task,
                 "staff_id":      data["staff_id"],
@@ -2039,6 +2044,8 @@ async def on_message(message: discord.Message):
 
     if message.author.bot:
         return
+    if message.guild is None:
+        return
 
     if message.channel.id in PROFANITY_CHANNELS:
         normalized = normalize_text(message.content)
@@ -2222,6 +2229,7 @@ async def auto_close_ticket_after_delay(channel: discord.TextChannel, member: di
 
     entry = idle_tickets.pop(channel.id, None)
     if entry: entry["task"].cancel()
+    await _clear_idle_state(channel.id)
 
     transcript_path = await build_transcript_file(channel)
     async with _tickets_lock:
@@ -4816,6 +4824,14 @@ def _beta_refresh_state(trainee_id: int, ttype: str) -> None:
     training_log_beta["trainee_topics"][f"{int(trainee_id)}:{ttype}"] = sorted(covered)
 
 
+def _beta_mirror_summary(rec: dict) -> str:
+    """One-line summary kept in training_logs_data for stats and ticket views."""
+    topics = BETA_TOPICS[rec["training_type"]]
+    picked = rec.get("topics") or []
+    names = ", ".join(topics[i - 1] for i in picked if 1 <= i <= len(topics))
+    return "Topics: " + (names or "none") + (f" | Notes: {rec['notes']}" if rec.get("notes") else "")
+
+
 def _beta_post_embed(rec: dict, guild: discord.Guild | None) -> discord.Embed:
     ttype = rec["training_type"]
     topics = BETA_TOPICS[ttype]
@@ -4936,8 +4952,10 @@ class BetaLogModal(discord.ui.Modal):
             thread = await _beta_create_post(interaction, rec)
         except Exception as e:
             async with _beta_logs_lock:
-                training_log_beta["counter"] = new_id - 1
-                await save_json(TRAINING_LOG_BETA_FILE, training_log_beta)
+                # Another submit may already have taken new_id + 1; keep its number.
+                if training_log_beta.get("counter") == new_id:
+                    training_log_beta["counter"] = new_id - 1
+                    await save_json(TRAINING_LOG_BETA_FILE, training_log_beta)
             await interaction.response.send_message(f"❌ Could not create the forum post: {e}", ephemeral=True)
             return
 
@@ -4948,13 +4966,13 @@ class BetaLogModal(discord.ui.Modal):
             "trainer_name": str(interaction.user),
             "trainee_id": trainee_id,
             "trainee_name": str(getattr(interaction.guild.get_member(trainee_id), "display_name", "") if interaction.guild else ""),
-            "summary": "Topics: " + (", ".join(topics[i - 1] for i in picked) or "none") +
-                       (f" | Notes: {rec['notes']}" if rec["notes"] else ""),
+            "summary": _beta_mirror_summary(rec),
             "session_duration": 0,
             "remarks": None,
             "progress_notes": None,
             "feedback": None,
             "source": "training_log_beta",
+            "beta_log_id": rec["id"],
         }
 
         async with _beta_logs_lock:
@@ -5022,6 +5040,27 @@ async def training_log_beta_command(interaction: discord.Interaction):
     )
 
 
+async def _beta_update_embed_for(rec: dict, guild: discord.Guild | None) -> bool:
+    """Edit the forum post of one log. Best effort: returns False on failure."""
+    if not rec.get("thread_id"):
+        return False
+    forum = _beta_forum()
+    thread = forum.get_thread(int(rec["thread_id"])) if forum else None
+    if thread is None:
+        try:
+            thread = await bot.fetch_channel(int(rec["thread_id"]))
+        except Exception as e:
+            print(f"⚠️ Could not fetch beta log thread: {e}")
+            return False
+    try:
+        message = await thread.fetch_message(thread.id)
+        await message.edit(embed=_beta_post_embed(rec, guild))
+        return True
+    except Exception as e:
+        print(f"⚠️ Could not edit beta log post: {e}")
+        return False
+
+
 class BetaEditLogModal(discord.ui.Modal):
     def __init__(self, rec: dict):
         super().__init__(title="✏️ Edit Training Log")
@@ -5062,23 +5101,31 @@ class BetaEditLogModal(discord.ui.Modal):
             training_log_beta["logs"][str(rec["id"])] = rec
             _beta_refresh_state(rec["trainee_id"], ttype)
             await save_json(TRAINING_LOG_BETA_FILE, training_log_beta)
+            same_trainee = [
+                other for other in training_log_beta["logs"].values()
+                if other is not rec
+                and other.get("trainee_id") == rec["trainee_id"]
+                and other.get("training_type") == ttype
+            ]
 
-        forum = _beta_forum()
-        thread = forum.get_thread(int(rec["thread_id"])) if forum and rec.get("thread_id") else None
-        if thread is None and forum and rec.get("thread_id"):
-            try:
-                thread = await bot.fetch_channel(int(rec["thread_id"]))
-            except Exception as e:
-                print(f"⚠️ Could not fetch beta log thread: {e}")
+        # Keep the old training_logs_data copy in step (views, stats, promotions).
+        async with _training_logs_lock:
+            for entry in training_logs_data.get(str(rec["ticket_id"]), []):
+                if entry.get("source") != "training_log_beta":
+                    continue
+                if entry.get("beta_log_id") == rec["id"] or (
+                    entry.get("beta_log_id") is None and entry.get("timestamp") == rec["created_at"]
+                ):
+                    entry["summary"] = _beta_mirror_summary(rec)
+                    break
+            await asyncio.to_thread(_save_json_sync, TRAINING_LOGS_FILE, training_logs_data)
 
-        edited = False
-        if thread is not None:
-            try:
-                message = await thread.fetch_message(thread.id)
-                await message.edit(embed=_beta_post_embed(rec, interaction.guild))
-                edited = True
-            except Exception as e:
-                print(f"⚠️ Could not edit beta log post: {e}")
+        edited = await _beta_update_embed_for(rec, interaction.guild)
+
+        # Later logs inherit topics from this one, so their posts need a refresh too.
+        for other in same_trainee:
+            if int(other.get("id", 0)) > int(rec["id"]):
+                await _beta_update_embed_for(other, interaction.guild)
 
         await interaction.response.send_message(
             f"✅ Updated **Training Log #{rec['id']}**." + ("" if edited else " Data saved, but the forum post could not be edited."),

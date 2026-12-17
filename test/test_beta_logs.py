@@ -341,3 +341,93 @@ async def test_posts_command_without_posts():
     inter = make_interaction(roles=[FakeRole(IDLE_ROLE)])
     await main.training_log_posts.callback(inter)
     assert "No training log posts" in inter.text()
+
+
+# ---------------------------------------------------------------------------
+# Bug fixes: mirror sync, later-post refresh, counter race
+# ---------------------------------------------------------------------------
+
+def test_beta_mirror_summary():
+    rec = {"training_type": "pilot", "topics": [1, 4], "notes": "ok"}
+    assert main._beta_mirror_summary(rec) == (
+        "Topics: IFR Clearance + Radio Check, SIDs | Notes: ok"
+    )
+    assert main._beta_mirror_summary(
+        {"training_type": "atc", "topics": [], "notes": None}
+    ) == "Topics: none"
+
+
+async def test_beta_update_embed_for_failures(monkeypatch, guild):
+    assert await main._beta_update_embed_for({"thread_id": None}, guild) is False
+
+    monkeypatch.setattr(main, "_beta_forum", lambda: None)
+
+    async def boom(_tid):
+        raise RuntimeError("no thread")
+
+    monkeypatch.setattr(main.bot, "fetch_channel", boom)
+    assert await main._beta_update_embed_for({"thread_id": "7001"}, guild) is False
+
+
+async def test_edit_refreshes_later_posts_and_mirror(forum, guild):
+    second = FakeThread(7002, "Training Log #2")
+    threads = {7001: forum.thread, 7002: second}
+    forum.get_thread = lambda tid: threads.get(tid)
+
+    main.training_log_beta["logs"]["1"] = {
+        "id": 1, "ticket_id": "501", "ticket_name": "training-1",
+        "trainer_id": 555, "trainee_id": 42, "training_type": "pilot",
+        "topics": [1], "notes": "old", "created_at": "2026-12-14T10:00:00+00:00",
+        "thread_id": "7001", "edited_at": None,
+    }
+    main.training_log_beta["logs"]["2"] = {
+        "id": 2, "ticket_id": "501", "ticket_name": "training-1",
+        "trainer_id": 555, "trainee_id": 42, "training_type": "pilot",
+        "topics": [2], "notes": None, "created_at": "2026-12-15T10:00:00+00:00",
+        "thread_id": "7002", "edited_at": None,
+    }
+    main.training_logs_data["501"] = [
+        {"source": "training_log_beta", "beta_log_id": 1,
+         "timestamp": "2026-12-14T10:00:00+00:00", "summary": "old summary"},
+        {"source": "training_log_beta", "beta_log_id": 2,
+         "timestamp": "2026-12-15T10:00:00+00:00", "summary": "other"},
+    ]
+
+    rec = main.training_log_beta["logs"]["1"]
+    modal = main.BetaEditLogModal(rec)
+    _set_fields(modal, "1 4", "updated")
+    await modal.on_submit(make_interaction(uid=555, guild=guild))
+
+    own_embed = forum.thread.messages[7001].edits[-1]["embed"]
+    assert "SIDs ✅" in own_embed.description
+    assert "updated" in own_embed.description
+
+    later_embed = second.messages[7002].edits[-1]["embed"]
+    assert "SIDs ✅" in later_embed.description
+    assert "Taxiing ✅" in later_embed.description
+
+    assert "SIDs" in main.training_logs_data["501"][0]["summary"]
+    assert "updated" in main.training_logs_data["501"][0]["summary"]
+    assert main.training_logs_data["501"][1]["summary"] == "other"
+
+
+async def test_failed_post_does_not_roll_back_newer_counter(monkeypatch, no_promotion, guild):
+    async def boom(interaction, rec):
+        raise RuntimeError("forum gone")
+
+    monkeypatch.setattr(main, "_beta_create_post", boom)
+    main.training_log_beta["counter"] = 5
+
+    async def bump_counter(func, path, data):
+        # Simulate another submit that already took number 7 while this one waited.
+        main.training_log_beta["counter"] = 7
+        return None
+
+    monkeypatch.setattr(main.asyncio, "to_thread", bump_counter)
+    inter = make_interaction(uid=555, guild=guild)
+    modal = _modal(types.SimpleNamespace(id=501, name="training-1"), _ticket(), "pilot")
+    _set_fields(modal, "1", "")
+
+    await modal.on_submit(inter)
+
+    assert main.training_log_beta["counter"] == 7
