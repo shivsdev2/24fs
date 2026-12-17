@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-import baba
+import main
 
 
 def _flight(**overrides):
@@ -23,7 +23,7 @@ def _flight(**overrides):
 
 @pytest.fixture
 def db(tmp_path):
-    return baba.DatabaseManager(str(tmp_path / "flights.db"))
+    return main.DatabaseManager(str(tmp_path / "flights.db"))
 
 
 async def test_add_and_count_flights(db):

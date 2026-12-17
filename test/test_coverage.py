@@ -1,6 +1,6 @@
-"""Meta test: every function in baba.py has a test or a written reason why not.
+"""Meta test: every function in main.py has a test or a written reason why not.
 
-Add a function to baba.py and this test fails until you test it or list it
+Add a function to main.py and this test fails until you test it or list it
 in ALLOWED below.
 """
 
@@ -10,7 +10,7 @@ import ast
 import pathlib
 import re
 
-import baba
+import main
 
 TEST_DIR = pathlib.Path(__file__).parent
 
@@ -33,7 +33,7 @@ ALLOWED = {
 
 
 def _module_functions() -> list[str]:
-    tree = ast.parse(pathlib.Path(baba.__file__).read_text())
+    tree = ast.parse(pathlib.Path(main.__file__).read_text())
     return [
         node.name
         for node in tree.body
@@ -70,5 +70,5 @@ def test_every_allowed_entry_has_a_reason():
 
 
 def test_no_duplicate_command_names():
-    names = [command.name for command in baba.bot.tree.get_commands()]
+    names = [command.name for command in main.bot.tree.get_commands()]
     assert len(names) == len(set(names))

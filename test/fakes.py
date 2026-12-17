@@ -1,6 +1,6 @@
 """Small fake Discord objects used by the tests.
 
-They copy only the parts of discord.py that baba.py touches: ids, names,
+They copy only the parts of discord.py that main.py touches: ids, names,
 roles, permissions, and the async send / edit calls.
 """
 

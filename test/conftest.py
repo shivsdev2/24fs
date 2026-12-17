@@ -1,6 +1,6 @@
 """Shared pytest setup.
 
-baba.py writes its JSON files next to the current working directory, so the
+main.py writes its JSON files next to the current working directory, so the
 tests run inside a temporary folder and import the bot from there.
 """
 
@@ -12,15 +12,15 @@ import pathlib
 import sys
 import tempfile
 
-# 1. Make baba.py importable.
+# 1. Make main.py importable.
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 # 2. Run inside a throw-away folder so no real bot data is touched.
-TMP_DIR = tempfile.mkdtemp(prefix="baba-pytest-")
+TMP_DIR = tempfile.mkdtemp(prefix="main-pytest-")
 os.chdir(TMP_DIR)
 
-import baba  # noqa: E402  (import after chdir on purpose)
+import main  # noqa: E402  (import after chdir on purpose)
 
 import pytest  # noqa: E402
 
@@ -44,37 +44,37 @@ STATEFUL = (
 
 @pytest.fixture(autouse=True)
 def fresh_state():
-    """Give every test a clean copy of the dicts baba.py keeps in memory."""
+    """Give every test a clean copy of the dicts main.py keeps in memory."""
     saved = {}
     for name in STATEFUL:
-        value = getattr(baba, name)
+        value = getattr(main, name)
         saved[name] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
 
-    baba.tickets_data.clear()
-    baba.levels_data.clear()
-    baba.warnings_data.clear()
-    baba.idle_state.clear()
-    baba.training_logs_data.clear()
-    baba.trainer_stats_data.clear()
-    baba.trainer_logs_count.clear()
-    baba.swear_data.clear()
-    baba.config = copy.deepcopy(baba.DEFAULT_CONFIG)
+    main.tickets_data.clear()
+    main.levels_data.clear()
+    main.warnings_data.clear()
+    main.idle_state.clear()
+    main.training_logs_data.clear()
+    main.trainer_stats_data.clear()
+    main.trainer_logs_count.clear()
+    main.swear_data.clear()
+    main.config = copy.deepcopy(main.DEFAULT_CONFIG)
 
-    baba.training_log_beta.clear()
-    baba.training_log_beta.update({"counter": 0, "logs": {}, "trainee_topics": {}})
+    main.training_log_beta.clear()
+    main.training_log_beta.update({"counter": 0, "logs": {}, "trainee_topics": {}})
 
-    baba.idle_tickets.clear()
-    baba.force_close_presses.clear()
-    baba.training_reminder_tasks.clear()
-    baba._shutdown_flag = False
-    baba._message_logs_dirty = False
-    baba._levels_dirty = False
-    baba.invalidate_rank_cache()
+    main.idle_tickets.clear()
+    main.force_close_presses.clear()
+    main.training_reminder_tasks.clear()
+    main._shutdown_flag = False
+    main._message_logs_dirty = False
+    main._levels_dirty = False
+    main.invalidate_rank_cache()
 
     yield
 
     for name, value in saved.items():
-        target = getattr(baba, name)
+        target = getattr(main, name)
         if isinstance(value, (dict, list)):
             target.clear()
             target.update(value) if isinstance(value, dict) else target.extend(value)
