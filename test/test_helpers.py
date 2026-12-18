@@ -291,3 +291,190 @@ def test_load_config_adds_defaults_and_fixes_reward_keys(tmp_path, monkeypatch):
     assert loaded["level_rewards"] == {"1": "A", "3": "B"}
     assert "welcome_image_url" in loaded
     assert json.loads(path.read_text())["level_rewards"] == {"1": "A", "3": "B"}
+
+
+# ---------------------------------------------------------------------------
+# Cached lookups, shared HTTP session and welcome image helpers
+# ---------------------------------------------------------------------------
+
+def test_save_json_sync_writes_compact_json(tmp_path):
+    path = tmp_path / "compact.json"
+    main._save_json_sync(str(path), {"a": 1, "b": [2, 3]})
+    assert path.read_text() == '{"a":1,"b":[2,3]}'
+
+
+async def test_get_or_fetch_user_prefers_cache(monkeypatch):
+    cached = FakeMember(100, "alice")
+    calls = []
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: cached)
+
+    async def fake_fetch(uid):
+        calls.append(uid)
+        return None
+
+    monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+    assert await main._get_or_fetch_user(100) is cached
+    assert calls == []
+
+
+async def test_get_or_fetch_user_fetches_on_miss_and_handles_failure(monkeypatch):
+    fetched = FakeMember(100, "alice")
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: None)
+
+    async def fake_fetch(uid):
+        if uid == 404:
+            raise RuntimeError("no user")
+        return fetched
+
+    monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+    assert await main._get_or_fetch_user(100) is fetched
+    assert await main._get_or_fetch_user(404) is None
+
+
+async def test_get_or_fetch_channel_prefers_cache_and_falls_back(monkeypatch):
+    from fakes import FakeChannel
+
+    cached = FakeChannel(1, "cached")
+    fetched = FakeChannel(2, "fetched")
+    calls = []
+    monkeypatch.setattr(main.bot, "get_channel", lambda cid: cached if cid == 1 else None)
+
+    async def fake_fetch(cid):
+        calls.append(cid)
+        if cid == 404:
+            raise RuntimeError("no channel")
+        return fetched
+
+    monkeypatch.setattr(main.bot, "fetch_channel", fake_fetch)
+    assert await main._get_or_fetch_channel(1) is cached
+    assert calls == []
+    assert await main._get_or_fetch_channel(2) is fetched
+    assert await main._get_or_fetch_channel(404) is None
+    assert calls == [2, 404]
+
+
+async def test_get_http_session_is_reused_and_closed():
+    try:
+        first = main._get_http_session()
+        second = main._get_http_session()
+        assert first is second
+        assert first.closed is False
+    finally:
+        await main.close_http_session()
+    assert main._http_session is None
+
+
+class _FakeResp:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    async def read(self):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+        self.urls = []
+
+    def get(self, url):
+        self.urls.append(url)
+        return _FakeResp(self.status, self.body)
+
+
+async def test_download_bytes_uses_shared_session(monkeypatch):
+    session = _FakeSession(200, b"data")
+    monkeypatch.setattr(main, "_get_http_session", lambda: session)
+    assert await main._download_bytes("http://x/bg.png") == b"data"
+    assert session.urls == ["http://x/bg.png"]
+
+    session.status = 404
+    assert await main._download_bytes("http://x/missing.png") is None
+
+
+async def test_download_bytes_returns_none_on_error(monkeypatch):
+    class Boom:
+        def get(self, url):
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(main, "_get_http_session", lambda: Boom())
+    assert await main._download_bytes("http://x/bg.png") is None
+
+
+async def test_get_welcome_background_caches_in_ram(monkeypatch):
+    main._welcome_bg_cache.clear()
+    calls = []
+
+    async def fake_download(url):
+        calls.append(url)
+        return b"bg"
+
+    monkeypatch.setattr(main, "_download_bytes", fake_download)
+    assert await main._get_welcome_background("http://x/bg.png") == b"bg"
+    assert await main._get_welcome_background("http://x/bg.png") == b"bg"
+    assert calls == ["http://x/bg.png"]
+
+
+async def test_get_welcome_background_keeps_cache_on_failure(monkeypatch):
+    main._welcome_bg_cache.clear()
+    main._welcome_bg_cache["http://x/bg.png"] = (b"old", time.time())
+
+    async def fail(url):
+        return None
+
+    monkeypatch.setattr(main, "_download_bytes", fail)
+    assert await main._get_welcome_background("http://x/bg.png") == b"old"
+
+
+def _png_bytes(width, height, colour):
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (width, height), colour).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_compose_welcome_image_returns_png():
+    bg = _png_bytes(400, 400, (10, 20, 30, 255))
+    avatar = _png_bytes(64, 64, (200, 10, 10, 255))
+    png = main._compose_welcome_image(bg, avatar, "alice", 7)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def test_create_welcome_image_uses_cached_bg_and_thread(monkeypatch):
+    from types import SimpleNamespace
+
+    main.config["welcome_image_url"] = "http://x/bg.png"
+    bg = _png_bytes(400, 400, (0, 0, 0, 255))
+    avatar = _png_bytes(64, 64, (255, 255, 255, 255))
+    calls = []
+
+    async def fake_bg(url):
+        calls.append(("bg", url))
+        return bg
+
+    async def fake_download(url):
+        calls.append(("av", url))
+        return avatar
+
+    monkeypatch.setattr(main, "_get_welcome_background", fake_bg)
+    monkeypatch.setattr(main, "_download_bytes", fake_download)
+
+    member = SimpleNamespace(
+        display_name="alice",
+        avatar=None,
+        default_avatar=SimpleNamespace(url="http://x/avatar.png"),
+    )
+    file = await main.create_welcome_image(member, 7)
+    assert file is not None
+    assert file.filename == "welcome.png"
+    assert calls == [("bg", "http://x/bg.png"), ("av", "http://x/avatar.png")]

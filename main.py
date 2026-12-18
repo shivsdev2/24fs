@@ -158,7 +158,7 @@ def _load_json_sync(path: str, default):
 def _save_json_sync(path: str, data):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4)
+        json.dump(data, f, separators=(",", ":"))
     if os.path.getsize(tmp) > 0:
         os.replace(tmp, path)
 
@@ -290,6 +290,28 @@ async def _get_user_name(user_id: str) -> str | None:
         _user_name_cache.pop(oldest, None)
     _user_name_cache[key] = (user.name, now)
     return user.name
+
+
+async def _get_or_fetch_user(user_id: int):
+    """Return a user from RAM cache, and only ask Discord on a miss."""
+    user = bot.get_user(user_id)
+    if user is not None:
+        return user
+    try:
+        return await bot.fetch_user(user_id)
+    except Exception:
+        return None
+
+
+async def _get_or_fetch_channel(channel_id: int):
+    """Return a channel or thread from RAM cache, and only ask Discord on a miss."""
+    channel = bot.get_channel(channel_id)
+    if channel is not None:
+        return channel
+    try:
+        return await bot.fetch_channel(channel_id)
+    except Exception:
+        return None
 
 # ============================================================================
 # MESSAGE LOGGING (Hardened bot)
@@ -640,6 +662,10 @@ async def shutdown_handler():
         await flush_archive_logs()
     except Exception as e:
         print(f"⚠️ Failed to flush server archive: {e}")
+    try:
+        await close_http_session()
+    except Exception as e:
+        print(f"⚠️ Failed to close HTTP session: {e}")
     _shutdown_flag = True
     for path, data in snapshots:
         try:
@@ -1626,56 +1652,107 @@ async def proceed_training(interaction: discord.Interaction):
 # WELCOME IMAGE (Hardened bot)
 # ============================================================================
 
+_http_session: aiohttp.ClientSession | None = None
+WELCOME_BG_TTL = 3600.0
+_welcome_bg_cache: dict[str, tuple[bytes, float]] = {}
+
+
+def _get_http_session() -> aiohttp.ClientSession:
+    """Keep one HTTP connection pool so image downloads skip a fresh handshake."""
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        timeout = aiohttp.ClientTimeout(total=10)
+        connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+        _http_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+    return _http_session
+
+
+async def close_http_session() -> None:
+    global _http_session
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session = None
+
+
+async def _download_bytes(url: str) -> bytes | None:
+    try:
+        async with _get_http_session().get(url) as r:
+            if r.status != 200:
+                return None
+            return await r.read()
+    except Exception:
+        return None
+
+
+async def _get_welcome_background(url: str) -> bytes | None:
+    """Keep the welcome background image in RAM for one hour."""
+    now = datetime.now(timezone.utc).timestamp()
+    cached = _welcome_bg_cache.get(url)
+    if cached and now - cached[1] < WELCOME_BG_TTL:
+        return cached[0]
+    data = await _download_bytes(url)
+    if data is None:
+        return cached[0] if cached else None
+    _welcome_bg_cache.clear()
+    _welcome_bg_cache[url] = (data, now)
+    return data
+
+
+def _compose_welcome_image(bg_data: bytes, av_data: bytes, display_name: str, member_count: int) -> bytes:
+    """Build the welcome PNG. Runs in a worker thread so the bot stays responsive."""
+    bg     = Image.open(io.BytesIO(bg_data)).convert("RGBA")
+    avatar = Image.open(io.BytesIO(av_data)).convert("RGBA").resize((200, 200), Image.Resampling.LANCZOS)
+    mask   = Image.new("L", (200, 200), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 200, 200), fill=255)
+    out    = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    out.paste(avatar, (0, 0))
+    out.putalpha(mask)
+    bw, bh = bg.size
+    avatar_pos = ((bw - 200) // 2, (bh - 200) // 2)
+    bg.paste(out, avatar_pos, out)
+
+    # Draw the member name and join number under the avatar.
+    try:
+        text = f"{display_name}  |  #{member_count}"
+        text = text.encode("ascii", "ignore").decode() or f"#{member_count}"
+        try:
+            font = ImageFont.load_default(size=28)
+        except TypeError:          # older Pillow
+            font = ImageFont.load_default()
+        draw = ImageDraw.Draw(bg)
+        box = draw.textbbox((0, 0), text, font=font)
+        text_w, text_h = box[2] - box[0], box[3] - box[1]
+        text_x = (bw - text_w) / 2
+        text_y = avatar_pos[1] + 200 + 14
+        if text_y + text_h < bh:
+            draw.rectangle([text_x - 12, text_y - 6, text_x + text_w + 12, text_y + text_h + 6],
+                           fill=(0, 0, 0, 140))
+            draw.text((text_x, text_y), text, font=font, fill=(255, 255, 255, 255))
+    except Exception as e:
+        print(f"Welcome text error: {e}")
+
+    buf = io.BytesIO()
+    bg.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 async def create_welcome_image(member: discord.Member, member_count: int) -> discord.File | None:
     bg_url = config.get("welcome_image_url")
     if not bg_url:
         return None
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(bg_url) as r:
-                if r.status != 200: return None
-                bg_data = await r.read()
-            av_url = member.avatar.url if member.avatar else member.default_avatar.url
-            async with session.get(str(av_url)) as r:
-                if r.status != 200: return None
-                av_data = await r.read()
+        bg_data = await _get_welcome_background(bg_url)
+        if bg_data is None:
+            return None
+        av_url = member.avatar.url if member.avatar else member.default_avatar.url
+        av_data = await _download_bytes(str(av_url))
+        if av_data is None:
+            return None
 
-        bg     = Image.open(io.BytesIO(bg_data)).convert("RGBA")
-        avatar = Image.open(io.BytesIO(av_data)).convert("RGBA").resize((200, 200), Image.Resampling.LANCZOS)
-        mask   = Image.new("L", (200, 200), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, 200, 200), fill=255)
-        out    = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
-        out.paste(avatar, (0, 0))
-        out.putalpha(mask)
-        bw, bh = bg.size
-        avatar_pos = ((bw - 200) // 2, (bh - 200) // 2)
-        bg.paste(out, avatar_pos, out)
-
-        # Draw the member name and join number under the avatar.
-        try:
-            text = f"{member.display_name}  |  #{member_count}"
-            text = text.encode("ascii", "ignore").decode() or f"#{member_count}"
-            try:
-                font = ImageFont.load_default(size=28)
-            except TypeError:          # older Pillow
-                font = ImageFont.load_default()
-            draw = ImageDraw.Draw(bg)
-            box = draw.textbbox((0, 0), text, font=font)
-            text_w, text_h = box[2] - box[0], box[3] - box[1]
-            text_x = (bw - text_w) / 2
-            text_y = avatar_pos[1] + 200 + 14
-            if text_y + text_h < bh:
-                draw.rectangle([text_x - 12, text_y - 6, text_x + text_w + 12, text_y + text_h + 6],
-                               fill=(0, 0, 0, 140))
-                draw.text((text_x, text_y), text, font=font, fill=(255, 255, 255, 255))
-        except Exception as e:
-            print(f"Welcome text error: {e}")
-
-        buf = io.BytesIO()
-        bg.save(buf, format="PNG")
-        buf.seek(0)
-        return discord.File(buf, filename="welcome.png")
+        png = await asyncio.to_thread(
+            _compose_welcome_image, bg_data, av_data, member.display_name, member_count
+        )
+        return discord.File(io.BytesIO(png), filename="welcome.png")
     except Exception as e:
         print(f"Welcome image error: {e}")
         return None
@@ -3548,7 +3625,9 @@ async def unban(interaction: discord.Interaction, user_id: str, reason: str = "N
         await interaction.response.send_message("❌ No permission.", ephemeral=True); return
     try:
         uid = int(user_id)
-        user = await bot.fetch_user(uid)
+        user = await _get_or_fetch_user(uid)
+        if user is None:
+            raise ValueError("unknown user")
         await rate_limited_call(interaction.guild.unban, user, reason=f"{reason} | By: {interaction.user}")
         await send_mod_log(interaction.guild, "unban", interaction.user, user, reason)
         embed = discord.Embed(title="✅ User Unbanned", description=f"{user.mention} unbanned.", color=discord.Color.green())
@@ -4015,10 +4094,10 @@ async def send_inactive_tickets_report(channel: discord.TextChannel, is_auto: bo
                             member = await guild.fetch_member(user_id)
                             creator_info = f"<@{member.id}> (`{member.name}`)"
                         except:
-                            try:
-                                user = await bot.fetch_user(user_id)
+                            user = await _get_or_fetch_user(user_id)
+                            if user is not None:
                                 creator_info = f"<@{user.id}> (`{user.name}`)"
-                            except:
+                            else:
                                 creator_info = f"<@{user_id}> (unknown)"
 
                     mode = ticket_data.get("mode", "training")
@@ -4682,15 +4761,18 @@ async def training_log(interaction: discord.Interaction):
 
     trainee_id = ticket["user_id"]
     trainee_name = "Unknown"
-    try:
-        trainee = await interaction.guild.fetch_member(trainee_id)
-        trainee_name = trainee.display_name
-    except:
+    trainee = interaction.guild.get_member(trainee_id)
+    if trainee is None:
         try:
-            user = await bot.fetch_user(trainee_id)
+            trainee = await interaction.guild.fetch_member(trainee_id)
+        except Exception:
+            trainee = None
+    if trainee is not None:
+        trainee_name = trainee.display_name
+    else:
+        user = await _get_or_fetch_user(trainee_id)
+        if user is not None:
             trainee_name = user.name
-        except:
-            pass
 
     modal = TrainingLogModal(interaction.channel, trainee_id, trainee_name)
     await interaction.response.send_modal(modal)
@@ -5137,11 +5219,10 @@ async def _beta_update_embed_for(rec: dict, guild: discord.Guild | None) -> bool
     forum = _beta_forum()
     thread = forum.get_thread(int(rec["thread_id"])) if forum else None
     if thread is None:
-        try:
-            thread = await bot.fetch_channel(int(rec["thread_id"]))
-        except Exception as e:
-            print(f"⚠️ Could not fetch beta log thread: {e}")
-            return False
+        thread = await _get_or_fetch_channel(int(rec["thread_id"]))
+    if thread is None:
+        print("⚠️ Could not fetch beta log thread")
+        return False
     try:
         message = await thread.fetch_message(thread.id)
         await message.edit(embed=_beta_post_embed(rec, guild))
@@ -5545,6 +5626,12 @@ if __name__ == "__main__":
         print("❌ DISCORD_TOKEN not set in .env")
     else:
         print("🚀 Starting bot...")
+        try:
+            import uvloop
+            uvloop.install()
+            print("⚡ uvloop enabled")
+        except ImportError:
+            pass
         try:
             bot.run(token)
         except discord.errors.LoginFailure:
