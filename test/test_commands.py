@@ -69,6 +69,28 @@ async def test_leaderboard_uses_cached_ranking(monkeypatch):
     assert "user2" in embed.fields[0].name
 
 
+async def test_get_user_name_caches_fetch(monkeypatch):
+    calls = []
+
+    async def fake_fetch(uid):
+        calls.append(uid)
+        return types.SimpleNamespace(name="alice")
+
+    monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+
+    assert await main._get_user_name("100") == "alice"
+    assert await main._get_user_name("100") == "alice"
+    assert calls == [100]
+
+
+async def test_get_user_name_returns_none_when_fetch_fails(monkeypatch):
+    async def fake_fetch(uid):
+        raise RuntimeError("unknown user")
+
+    monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+    assert await main._get_user_name("404") is None
+
+
 async def test_setlevel_sets_total_xp():
     inter = make_interaction()
     member = FakeMember(100, "bob")

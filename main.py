@@ -237,8 +237,9 @@ message_logs  = _load_json_sync(MESSAGE_LOG_FILE,  {"messages": []})
 user_tickets_data = _load_json_sync(USER_TICKETS_FILE, {})
 
 # XP ranking cache (rebuilt at most every RANK_CACHE_TTL seconds).
+# "ranks" maps user id -> 1-based position so /profile is O(1) after the build.
 RANK_CACHE_TTL = 30.0
-_rank_cache: dict = {"data": [], "at": 0.0}
+_rank_cache: dict = {"data": [], "ranks": {}, "at": 0.0}
 
 
 def invalidate_rank_cache() -> None:
@@ -257,8 +258,38 @@ async def get_ranked_users() -> list[tuple[str, dict]]:
             reverse=True,
         )
     _rank_cache["data"] = ranked
+    _rank_cache["ranks"] = {uid: i for i, (uid, _) in enumerate(ranked, 1)}
     _rank_cache["at"] = now
     return ranked
+
+
+# Small caches kept in RAM: leaderboard names and last ticket activity.
+USER_NAME_CACHE_TTL = 300.0
+USER_NAME_CACHE_MAX = 2000
+_user_name_cache: dict[int, tuple[str, float]] = {}
+_ticket_activity: dict[int, tuple[float, int]] = {}
+
+
+async def _get_user_name(user_id: str) -> str | None:
+    """Resolve a Discord user name, reusing it from RAM for 5 minutes."""
+    key = int(user_id)
+    now = datetime.now(timezone.utc).timestamp()
+    cached = _user_name_cache.get(key)
+    if cached and now - cached[1] < USER_NAME_CACHE_TTL:
+        return cached[0]
+    user = bot.get_user(key)
+    if user is None:
+        try:
+            user = await bot.fetch_user(key)
+        except Exception:
+            return cached[0] if cached else None
+    if user is None:
+        return cached[0] if cached else None
+    if len(_user_name_cache) >= USER_NAME_CACHE_MAX:
+        oldest = min(_user_name_cache, key=lambda k: _user_name_cache[k][1])
+        _user_name_cache.pop(oldest, None)
+    _user_name_cache[key] = (user.name, now)
+    return user.name
 
 # ============================================================================
 # MESSAGE LOGGING (Hardened bot)
@@ -355,17 +386,17 @@ LEET_MAP = {
     '4': 'a', '@': 'a', '5': 's', '3': 'e', '1': 'i', '0': 'o', '2': 'z',
     '8': 'b', '6': 'g', '7': 't', '9': 'g'
 }
+_LEET_TABLE = str.maketrans(LEET_MAP)
+_NON_WORD_RE = re.compile(r'[^a-z0-9\s]')
 
 PROFANITY_FILE = os.path.join(DATA_DIR, "profanity.json")
 ALLOWED_WORDS = {"fuck", "dumb", "shit", "ass"}
 
 
 def normalize_text(text: str) -> str:
-    text = text.lower()
-    for leet, char in LEET_MAP.items():
-        text = text.replace(leet, char)
-    text = re.sub(r'[^a-z0-9\s]', '', text)
-    return text
+    # One translate pass and one compiled regex are faster than 11 replaces.
+    text = text.lower().translate(_LEET_TABLE)
+    return _NON_WORD_RE.sub('', text)
 
 def load_profanity_data():
     if not os.path.exists(PROFANITY_FILE):
@@ -500,6 +531,13 @@ def calculate_xp_for_level(level: int) -> int:
     return level * 750 + (level - 1) * 500
 
 
+def total_xp_for_level(level: int) -> int:
+    """Total XP needed to reach a level. Same as summing from 1 to level."""
+    if level <= 0:
+        return 0
+    return 625 * level * level + 125 * level
+
+
 def get_level_from_xp(xp: int) -> int:
     """Closed form: level n needs a total of 625*n^2 + 125*n XP.
     Same result as the old subtraction loop, without the loop."""
@@ -598,6 +636,10 @@ async def shutdown_handler():
         (SHOP_DATA_FILE,         shop_data),
         (SWEAR_USERS_FILE,       swear_data),
     )
+    try:
+        await flush_archive_logs()
+    except Exception as e:
+        print(f"⚠️ Failed to flush server archive: {e}")
     _shutdown_flag = True
     for path, data in snapshots:
         try:
@@ -653,6 +695,7 @@ async def _flush_task():
     try:
         await flush_message_logs()
         await flush_levels()
+        await flush_archive_logs()
     except Exception as e:
         print(f"⚠️ Flush task error: {e}")
 
@@ -2091,7 +2134,15 @@ async def on_message(message: discord.Message):
                 print(f"Profanity filter error: {e}")
             return
 
-    if message.channel.name.startswith("training-"):
+    channel_name = getattr(message.channel, "name", "") or ""
+    if channel_name.startswith("training-"):
+        # Keep last human activity in RAM so the inactive check needs no history read.
+        created = getattr(message, "created_at", None)
+        ts = created.timestamp() if created else datetime.now(timezone.utc).timestamp()
+        if message.channel.id not in _ticket_activity and len(_ticket_activity) >= 5000:
+            _ticket_activity.pop(next(iter(_ticket_activity)), None)
+        _ticket_activity[message.channel.id] = (ts, message.author.id)
+
         instructor_role_ids = [
             v for k in ("training_department_role", "flight_trainer_role",
                          "atc_trainer_role", "ground_crew_trainer_role")
@@ -2278,6 +2329,38 @@ SERVER_ARCHIVE_DIR = "server_archive"
 os.makedirs(SERVER_ARCHIVE_DIR, exist_ok=True)
 
 ARCHIVE_SEND_CHANNEL_ID = 1486396905394278510
+_archive_pending: dict[str, list[str]] = {}
+_archive_lock = asyncio.Lock()
+
+
+async def flush_archive_logs() -> None:
+    """Write buffered server archive lines to their files in one batch."""
+    if not _archive_pending:
+        return
+    async with _archive_lock:
+        if not _archive_pending:
+            return
+        pending = {path: list(lines) for path, lines in _archive_pending.items()}
+        _archive_pending.clear()
+
+    def _write():
+        failed = {}
+        for path, lines in pending.items():
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.writelines(lines)
+            except OSError as e:
+                failed[path] = lines
+                print(f"⚠️ Archive write failed for {path}: {e}")
+        return failed
+
+    failed = await asyncio.to_thread(_write)
+    if failed:
+        async with _archive_lock:
+            for path, lines in failed.items():
+                _archive_pending.setdefault(path, []).extend(lines)
+
 
 def _sanitize_name(name: str) -> str:
     """Sanitize file/folder names to be OS-safe."""
@@ -2342,13 +2425,10 @@ async def log_to_server_archive(message: discord.Message):
         content += " [Embed]"
         
     line = f"[{timestamp}] {message.author.name} ({message.author.id}): {content}\n"
-    
-    def _append():
-        os.makedirs(cat_path, exist_ok=True)
-        with open(file_path, "a", encoding="utf-8") as f:
-            f.write(line)
-            
-    await asyncio.to_thread(_append)
+
+    # Keep lines in RAM. flush_archive_logs() writes them in one batch.
+    async with _archive_lock:
+        _archive_pending.setdefault(file_path, []).append(line)
 
 @tasks.loop(hours=17 * 24)
 async def auto_archive_server():
@@ -2356,6 +2436,7 @@ async def auto_archive_server():
         return
         
     print("📦 Starting automatic server archive (17-day cycle)...")
+    await flush_archive_logs()
     
     # 1. Create zip
     zip_base = f"server_archive_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
@@ -2489,11 +2570,8 @@ def get_shop_user(user_id: int) -> dict:
 
 
 async def get_xp_rank(user_id: int) -> int | None:
-    ranked = await get_ranked_users()
-    for i, (uid, _) in enumerate(ranked, 1):
-        if uid == str(user_id):
-            return i
-    return None
+    await get_ranked_users()
+    return _rank_cache["ranks"].get(str(user_id))
 
 
 async def _archive_old_transactions(old_txns: list) -> None:
@@ -3352,7 +3430,7 @@ async def rank(interaction: discord.Interaction, member: discord.Member | None =
         data     = get_user_data(target.id)
         level    = data["level"]
         total_xp = data["xp"]
-    used_xp  = sum(calculate_xp_for_level(i) for i in range(1, level + 1))
+    used_xp  = total_xp_for_level(level)
     current  = total_xp - used_xp
     needed   = calculate_xp_for_level(level + 1)
     embed = discord.Embed(title=f"{target.name}'s Rank", color=discord.Color.purple())
@@ -3369,11 +3447,10 @@ async def leaderboard(interaction: discord.Interaction):
     top = (await get_ranked_users())[:10]
     embed = discord.Embed(title="Leaderboard", color=discord.Color.gold())
     for i, (uid, data) in enumerate(top, 1):
-        try:
-            user = await bot.fetch_user(int(uid))
-            embed.add_field(name=f"{i}. {user.name}", value=f"Level {data['level']} • {data['xp']:,} XP", inline=False)
-        except Exception:
+        name = await _get_user_name(uid)
+        if name is None:
             continue
+        embed.add_field(name=f"{i}. {name}", value=f"Level {data['level']} • {data['xp']:,} XP", inline=False)
     await interaction.followup.send(embed=embed)
 
 
@@ -3388,7 +3465,7 @@ async def setlevel(interaction: discord.Interaction, member: discord.Member, lev
         if level <= 0:
             data["xp"] = 0; data["level"] = 0
         else:
-            data["xp"]    = sum(calculate_xp_for_level(i) for i in range(1, level + 1))
+            data["xp"]    = total_xp_for_level(level)
             data["level"] = level
         invalidate_rank_cache()
         await save_json(LEVELS_FILE, levels_data)
@@ -3875,25 +3952,38 @@ async def send_inactive_tickets_report(channel: discord.TextChannel, is_auto: bo
 
         guild = channel.guild
 
+        # Copy only the fields we need, then release the lock before any network call.
         async with _tickets_lock:
-            for channel_id_str, ticket_data in tickets_data.items():
-                if ticket_data.get("status") != "open":
-                    continue
-                if ticket_data.get("mode") == "examination":
-                    continue
-                if ticket_data.get("stage") == "waiting":
-                    continue
+            candidates = [
+                (cid, dict(td)) for cid, td in tickets_data.items()
+                if td.get("status") == "open"
+                and td.get("mode") != "examination"
+                and td.get("stage") != "waiting"
+            ]
 
-                channel_id = int(channel_id_str)
-                ch = guild.get_channel(channel_id)
-                if not ch or not ch.name.startswith("training-"):
-                    continue
-                if channel_id in idle_tickets:
-                    continue
+        for channel_id_str, ticket_data in candidates:
+            if ticket_data.get("status") != "open":
+                continue
+            if ticket_data.get("mode") == "examination":
+                continue
+            if ticket_data.get("stage") == "waiting":
+                continue
 
-                last_message_time = None
-                last_message_author = None
-                try:
+            channel_id = int(channel_id_str)
+            ch = guild.get_channel(channel_id)
+            if not ch or not ch.name.startswith("training-"):
+                continue
+            if channel_id in idle_tickets:
+                continue
+
+            last_message_time = None
+            last_message_author = None
+            try:
+                cached_activity = _ticket_activity.get(channel_id)
+                if cached_activity is not None:
+                    last_message_time = datetime.fromtimestamp(cached_activity[0], timezone.utc)
+                    last_message_author = f"<@{cached_activity[1]}>"
+                else:
                     async for msg in ch.history(limit=50, oldest_first=False):
                         if msg.author.bot:
                             continue
@@ -3901,55 +3991,55 @@ async def send_inactive_tickets_report(channel: discord.TextChannel, is_auto: bo
                         last_message_author = f"<@{msg.author.id}>"
                         break
 
-                    if last_message_time is None:
-                        created_at = datetime.fromisoformat(ticket_data["created_at"])
-                        if created_at.tzinfo is None:
-                            created_at = created_at.replace(tzinfo=timezone.utc)
-                        last_message_time = created_at
-                        last_message_author = "No messages (created)"
+                if last_message_time is None:
+                    created_at = datetime.fromisoformat(ticket_data["created_at"])
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    last_message_time = created_at
+                    last_message_author = "No messages (created)"
 
-                    if last_message_time.tzinfo is None:
-                        last_message_time = last_message_time.replace(tzinfo=timezone.utc)
+                if last_message_time.tzinfo is None:
+                    last_message_time = last_message_time.replace(tzinfo=timezone.utc)
 
-                    if last_message_time.timestamp() < cutoff_time:
-                        purpose = ticket_data.get("purpose", "Unknown")
-                        category = purpose.split()[0] if purpose else "Unknown"
-                        hours_inactive = int((now - last_message_time).total_seconds() / 3600)
+                if last_message_time.timestamp() < cutoff_time:
+                    purpose = ticket_data.get("purpose", "Unknown")
+                    category = purpose.split()[0] if purpose else "Unknown"
+                    hours_inactive = int((now - last_message_time).total_seconds() / 3600)
 
-                        user_id = ticket_data["user_id"]
-                        member = guild.get_member(user_id)
-                        if member:
+                    user_id = ticket_data["user_id"]
+                    member = guild.get_member(user_id)
+                    if member:
+                        creator_info = f"<@{member.id}> (`{member.name}`)"
+                    else:
+                        try:
+                            member = await guild.fetch_member(user_id)
                             creator_info = f"<@{member.id}> (`{member.name}`)"
-                        else:
+                        except:
                             try:
-                                member = await guild.fetch_member(user_id)
-                                creator_info = f"<@{member.id}> (`{member.name}`)"
+                                user = await bot.fetch_user(user_id)
+                                creator_info = f"<@{user.id}> (`{user.name}`)"
                             except:
-                                try:
-                                    user = await bot.fetch_user(user_id)
-                                    creator_info = f"<@{user.id}> (`{user.name}`)"
-                                except:
-                                    creator_info = f"<@{user_id}> (unknown)"
+                                creator_info = f"<@{user_id}> (unknown)"
 
-                        mode = ticket_data.get("mode", "training")
-                        status_display = "Examination" if mode == "examination" else "Training"
+                    mode = ticket_data.get("mode", "training")
+                    status_display = "Examination" if mode == "examination" else "Training"
 
-                        inactive_tickets.append({
-                            "channel": ch,
-                            "channel_name": ch.name,
-                            "channel_id": ch.id,
-                            "creator_info": creator_info,
-                            "category": category,
-                            "purpose": purpose,
-                            "hours_inactive": hours_inactive,
-                            "last_message_time": last_message_time,
-                            "last_message_author": last_message_author,
-                            "created_at": datetime.fromisoformat(ticket_data["created_at"]),
-                            "status": status_display,
-                        })
-                except Exception as e:
-                    print(f"Error in check: {e}")
-                    continue
+                    inactive_tickets.append({
+                        "channel": ch,
+                        "channel_name": ch.name,
+                        "channel_id": ch.id,
+                        "creator_info": creator_info,
+                        "category": category,
+                        "purpose": purpose,
+                        "hours_inactive": hours_inactive,
+                        "last_message_time": last_message_time,
+                        "last_message_author": last_message_author,
+                        "created_at": datetime.fromisoformat(ticket_data["created_at"]),
+                        "status": status_display,
+                    })
+            except Exception as e:
+                print(f"Error in check: {e}")
+                continue
 
         inactive_tickets.sort(key=lambda x: x["hours_inactive"], reverse=True)
 

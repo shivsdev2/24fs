@@ -26,6 +26,16 @@ def test_calculate_xp_for_level():
     assert main.calculate_xp_for_level(10) == 12000
 
 
+@pytest.mark.parametrize("level", list(range(0, 31)))
+def test_total_xp_for_level_matches_sum(level):
+    expected = sum(main.calculate_xp_for_level(i) for i in range(1, level + 1))
+    assert main.total_xp_for_level(level) == expected
+
+
+def test_total_xp_for_level_negative_is_zero():
+    assert main.total_xp_for_level(-5) == 0
+
+
 @pytest.mark.parametrize("level", list(range(0, 41)))
 def test_get_level_from_xp_matches_thresholds(level):
     total = sum(main.calculate_xp_for_level(i) for i in range(1, level + 1))
@@ -196,6 +206,16 @@ async def test_get_ranked_users_sorts_and_caches():
 
     main.invalidate_rank_cache()
     assert len(await main.get_ranked_users()) == 3
+
+
+async def test_get_xp_rank_reads_cached_map():
+    main.levels_data["1"] = {"xp": 100, "level": 0}
+    main.levels_data["2"] = {"xp": 900, "level": 1}
+    main.invalidate_rank_cache()
+
+    assert await main.get_xp_rank(1) == 2
+    assert await main.get_xp_rank(2) == 1
+    assert main._rank_cache["ranks"] == {"2": 1, "1": 2}
 
 
 # ---------------------------------------------------------------------------

@@ -137,6 +137,8 @@ async def test_on_message_awards_xp_and_marks_dirty(hooked):
     assert user["xp"] == 10
     assert main._levels_dirty is True
     assert hooked, "commands were not processed"
+    assert 501 in main._ticket_activity
+    assert main._ticket_activity[501][1] == 42
 
 
 async def test_on_message_respects_cooldown(hooked):

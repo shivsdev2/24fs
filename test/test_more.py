@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import types
+from datetime import datetime, timezone
 
 import pytest
 
@@ -504,6 +505,70 @@ async def test_auto_archive_server_without_channel(tmp_path, monkeypatch):
     await main.auto_archive_server()
     assert done, "archive was not created"
 
+
+async def test_flush_archive_logs_writes_buffered_lines(tmp_path, monkeypatch):
+    from fakes import FakeChannel, FakeGuild
+
+    monkeypatch.setattr(main, "SERVER_ARCHIVE_DIR", str(tmp_path / "archive"))
+    guild = FakeGuild()
+    channel = FakeChannel(501, "gate-1", guild=guild, category=types.SimpleNamespace(name="Ground Ops"))
+    author = types.SimpleNamespace(bot=False, name="bob", id=42)
+    msg = types.SimpleNamespace(
+        guild=guild, channel=channel, author=author, content="hello",
+        created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        attachments=[], embeds=[],
+    )
+
+    await main.log_to_server_archive(msg)
+    await main.log_to_server_archive(msg)
+
+    path = tmp_path / "archive" / "Ground Ops" / "gate-1.txt"
+    assert not path.exists(), "lines should stay in RAM until flush"
+    assert len(main._archive_pending[str(path)]) == 2
+
+    await main.flush_archive_logs()
+
+    lines = path.read_text().splitlines()
+    assert len(lines) == 2
+    assert "bob (42): hello" in lines[0]
+    assert main._archive_pending == {}
+
+    await main.flush_archive_logs()
+    assert path.read_text().count("hello") == 2
+
+
+async def test_inactive_report_uses_cached_activity(tmp_path, monkeypatch):
+    from fakes import FakeChannel, FakeGuild
+
+    guild = FakeGuild()
+    ticket_ch = FakeChannel(501, "training-5", guild=guild)
+    guild.channels.append(ticket_ch)
+    guild.members.append(FakeMember(42, "bob", guild=guild))
+
+    def no_history(*args, **kwargs):
+        raise AssertionError("history should not be read when activity is in RAM")
+
+    ticket_ch.history = no_history
+    main.tickets_data["501"] = {
+        "user_id": 42, "purpose": "Flight Training", "status": "open",
+        "stage": "training", "mode": "training",
+        "created_at": "2026-12-14T00:00:00+00:00",
+    }
+    old = main.datetime.now(main.timezone.utc).timestamp() - 72 * 3600
+    main._ticket_activity[501] = (old, 42)
+    check_ch = FakeChannel(main.AUTO_CHECK_CHANNEL_ID, "check", guild=guild)
+    main.last_check_messages.clear()
+
+    try:
+        await main.send_inactive_tickets_report(check_ch, is_auto=True)
+    finally:
+        main.last_check_messages.clear()
+
+    assert check_ch.sent
+    summary = check_ch.sent[0]["embed"]
+    assert "Found **1**" in summary.description
+    batch = check_ch.sent[1]["embed"]
+    assert any("training-5" in field.name for field in batch.fields)
 
 # ---------------------------------------------------------------------------
 # Ticket log helper

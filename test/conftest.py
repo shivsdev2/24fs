@@ -69,6 +69,9 @@ def fresh_state():
     main._shutdown_flag = False
     main._message_logs_dirty = False
     main._levels_dirty = False
+    main._user_name_cache.clear()
+    main._ticket_activity.clear()
+    main._archive_pending.clear()
     main.invalidate_rank_cache()
 
     yield
