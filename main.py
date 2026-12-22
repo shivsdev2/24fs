@@ -905,11 +905,16 @@ async def _get_waiting_room_category(guild: discord.Guild) -> discord.CategoryCh
 # IDLE AUTO-CLOSE (Hardened bot)
 # ============================================================================
 
+def _idle_duration_text(hours: int) -> str:
+    return f"{hours} hour{'s' if hours != 1 else ''}"
+
+
 async def idle_auto_close(
     channel: discord.TextChannel,
     staff_member: discord.Member,
     creator,
     wait_seconds: float = 86_400,
+    duration_hours: int = 24,
 ) -> None:
     try:
         if wait_seconds > 0:
@@ -932,7 +937,8 @@ async def idle_auto_close(
     embed = discord.Embed(
         title="🔒 Training Ticket Auto-Closed (Idle)",
         description=(
-            f"{creator.mention if creator else 'The ticket creator'} did not reply within 24 hours.\n"
+            f"{creator.mention if creator else 'The ticket creator'} did not reply within "
+            f"{_idle_duration_text(duration_hours)}.\n"
             "This ticket has been automatically closed."
         ),
         color=discord.Color.red(), timestamp=datetime.now(timezone.utc),
@@ -945,7 +951,7 @@ async def idle_auto_close(
 
     transcript_path = await build_transcript_file(channel)
     async with _tickets_lock:
-        ticket["feedback"]  = f"Auto-closed: idle — no creator reply within 24 h (marked by {staff_member.name})"
+        ticket["feedback"]  = f"Auto-closed: idle — no creator reply within {_idle_duration_text(duration_hours)} (marked by {staff_member.name})"
         ticket["status"]    = "auto_closed_idle"
         ticket["closed_at"] = datetime.now(timezone.utc).isoformat()
         await save_json(TICKETS_FILE, tickets_data)
@@ -958,7 +964,7 @@ async def idle_auto_close(
         try:
             await creator.send(
                 f"📄 Your training ticket `#{channel.name}` was automatically closed after "
-                "24 hours of no reply.\nPlease open a new ticket if you still need training.",
+                f"{_idle_duration_text(duration_hours)} of no reply.\nPlease open a new ticket if you still need training.",
                 file=discord.File(transcript_path),
             )
         except discord.Forbidden:
@@ -1832,7 +1838,11 @@ async def restore_idle_timers():
             continue
 
         elapsed = now - data["marked_at"]
-        remaining = max(0, 86_400 - elapsed)
+        duration_hours = data.get("duration_hours")
+        if not isinstance(duration_hours, int) or not 1 <= duration_hours <= 720:
+            duration_hours = 24
+        remaining = max(0, duration_hours * 3600 - elapsed)
+        duration_text = _idle_duration_text(duration_hours)
 
         if remaining <= 0:
             print(f"⏰ Idle timer expired for #{channel.name} — closing now")
@@ -1842,7 +1852,7 @@ async def restore_idle_timers():
             embed = discord.Embed(
                 title="🔒 Training Ticket Auto-Closed (Idle)",
                 description=(
-                    f"{creator.mention if creator else 'The ticket creator'} did not reply within 24 hours.\n"
+                    f"{creator.mention if creator else 'The ticket creator'} did not reply within {duration_text}.\n"
                     "This ticket has been automatically closed.\n\n"
                     "*(Timer expired while bot was offline)*"
                 ),
@@ -1856,7 +1866,7 @@ async def restore_idle_timers():
 
             transcript_path = await build_transcript_file(channel)
             async with _tickets_lock:
-                ticket["feedback"]  = f"Auto-closed: idle — timer expired during downtime (marked by {data['staff_mention']})"
+                ticket["feedback"]  = f"Auto-closed: idle — timer expired after {duration_text} during downtime (marked by {data['staff_mention']})"
                 ticket["status"]    = "auto_closed_idle"
                 ticket["closed_at"] = datetime.now(timezone.utc).isoformat()
                 await save_json(TICKETS_FILE, tickets_data)
@@ -1869,7 +1879,7 @@ async def restore_idle_timers():
                 try:
                     await creator.send(
                         f"📄 Your training ticket `#{channel.name}` was automatically closed after "
-                        "24 hours of no reply.\nPlease open a new ticket if you still need training.",
+                        f"{duration_text} of no reply.\nPlease open a new ticket if you still need training.",
                         file=discord.File(transcript_path),
                     )
                 except discord.Forbidden:
@@ -1902,11 +1912,14 @@ async def restore_idle_timers():
                 staff_member = FakeStaff(data["staff_mention"], data["staff_mention"])
 
             # Wait only the time that is left; idle_auto_close must not sleep again.
-            task = asyncio.create_task(idle_auto_close(channel, staff_member, creator, remaining))
+            task = asyncio.create_task(idle_auto_close(
+                channel, staff_member, creator, remaining, duration_hours
+            ))
             idle_tickets[ch_id] = {
                 "task":          task,
                 "staff_id":      data["staff_id"],
                 "staff_mention": data["staff_mention"],
+                "duration_hours": duration_hours,
             }
             print(f"  ✅ Restored idle timer for #{channel.name} — {remaining/3600:.1f}h remaining")
             restored += 1
@@ -2250,7 +2263,8 @@ async def on_message(message: discord.Message):
                     embed = discord.Embed(
                         title="✅ Creator Has Replied",
                         description=(
-                            f"{message.author.mention} replied within 24 hours. "
+                            f"{message.author.mention} replied within "
+                            f"{_idle_duration_text(entry.get('duration_hours', 24))}. "
                             "This ticket will **not** be automatically closed.\n\n"
                             f"{entry['staff_mention']}, the ticket creator has responded."
                         ),
@@ -3802,8 +3816,11 @@ async def closetraining(interaction: discord.Interaction, training_number: int):
 # SLASH COMMANDS — Idle system
 # ============================================================================
 
-@bot.tree.command(name="markidle", description="Mark a training ticket idle — creator has 24 h to reply or it auto-closes")
-async def markidle(interaction: discord.Interaction):
+@bot.tree.command(name="markidle", description="Mark a ticket idle; optionally set hours before auto-close")
+async def markidle(
+    interaction: discord.Interaction,
+    duration_hours: app_commands.Range[int, 1, 720] | None = None,
+):
     if not any(r.id == IDLE_ROLE_ID for r in interaction.user.roles):
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
         return
@@ -3822,6 +3839,8 @@ async def markidle(interaction: discord.Interaction):
     try:    creator = await interaction.guild.fetch_member(ticket["user_id"])
     except: creator = None
     creator_mention = creator.mention if creator else f"<@{ticket['user_id']}>"
+    duration_hours = 24 if duration_hours is None else duration_hours
+    duration_text = _idle_duration_text(duration_hours)
 
     is_reset = interaction.channel.id in idle_tickets
     if is_reset:
@@ -3837,26 +3856,31 @@ async def markidle(interaction: discord.Interaction):
             "channel_id":     interaction.channel.id,
             "guild_id":       interaction.guild.id,
             "creator_id":     ticket["user_id"],
+            "duration_hours": duration_hours,
         }
         asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
 
-    task = asyncio.create_task(idle_auto_close(interaction.channel, interaction.user, creator))
+    task = asyncio.create_task(idle_auto_close(
+        interaction.channel, interaction.user, creator,
+        duration_hours * 3600, duration_hours,
+    ))
     idle_tickets[interaction.channel.id] = {
         "task":          task,
         "staff_id":      interaction.user.id,
         "staff_mention": interaction.user.mention,
+        "duration_hours": duration_hours,
     }
 
     title = "⏳ Ticket Marked Idle — Timer Reset" if is_reset else "⏳ Ticket Marked as Idle"
     desc  = (
-        f"{creator_mention}, this ticket has been marked as idle"
+        "This ticket has been marked as idle"
         f"{' **again**' if is_reset else ''} by {interaction.user.mention}.\n\n"
-        "⚠️ **If you do not reply within 24 hours, this ticket will be automatically closed.**"
+        f"⚠️ **If you do not reply within {duration_text}, this ticket will be automatically closed.**"
     )
     embed = discord.Embed(title=title, description=desc, color=discord.Color.orange(), timestamp=datetime.now(timezone.utc))
     embed.set_footer(text=f"Marked idle by {interaction.user.name}")
-    await interaction.channel.send(embed=embed)
-    await interaction.response.send_message("✅ Ticket marked as idle. 24-hour timer started.", ephemeral=True)
+    await interaction.channel.send(content=creator_mention, embed=embed)
+    await interaction.response.send_message(f"✅ Ticket marked as idle. {_idle_duration_text(duration_hours)} timer started.", ephemeral=True)
 
 
 @bot.tree.command(name="unmarkidle", description="Cancel the idle timer on a training ticket")

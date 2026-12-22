@@ -343,10 +343,6 @@ async def test_posts_command_without_posts():
     assert "No training log posts" in inter.text()
 
 
-# ---------------------------------------------------------------------------
-# Bug fixes: mirror sync, later-post refresh, counter race
-# ---------------------------------------------------------------------------
-
 def test_beta_mirror_summary():
     rec = {"training_type": "pilot", "topics": [1, 4], "notes": "ok"}
     assert main._beta_mirror_summary(rec) == (

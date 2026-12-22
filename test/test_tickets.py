@@ -8,7 +8,7 @@ import types
 import pytest
 
 import main
-from fakes import FakeChannel, FakeGuild, FakeMember, make_interaction
+from fakes import FakeChannel, FakeGuild, FakeMember, FakeRole, make_interaction
 
 
 class FakeTask:
@@ -281,19 +281,47 @@ async def test_restore_idle_timers_waits_only_remaining_time(monkeypatch, guild)
 
     calls = []
 
-    async def fake_close(ch, staff, creator, wait_seconds=86_400):
-        calls.append(wait_seconds)
+    async def fake_close(ch, staff, creator, wait_seconds=86_400, duration_hours=24):
+        calls.append((wait_seconds, duration_hours))
 
     monkeypatch.setattr(main, "idle_auto_close", fake_close)
     now = main.datetime.now(main.timezone.utc).timestamp()
     main.idle_state["501"] = {
         "guild_id": 999, "marked_at": now - 3600, "staff_id": 9,
-        "staff_mention": "<@9>", "creator_id": 42,
+        "staff_mention": "<@9>", "creator_id": 42, "duration_hours": 36,
     }
     await main.restore_idle_timers()
 
     assert len(calls) == 1
-    assert 86_400 - 3700 < calls[0] < 86_400 - 3500
+    assert 36 == calls[0][1]
+    assert 36 * 3600 - 3700 < calls[0][0] < 36 * 3600 - 3500
+
+
+@pytest.mark.parametrize(("requested_hours", "expected_hours"), [(None, 24), (12, 12)])
+async def test_markidle_uses_requested_duration_or_default(monkeypatch, requested_hours, expected_hours):
+    inter = make_interaction(roles=[FakeRole(main.IDLE_ROLE_ID)])
+    main.tickets_data["501"] = {"user_id": 42, "status": "open"}
+    calls = []
+
+    async def fake_close(channel, staff, creator, wait_seconds=86_400, duration_hours=24):
+        calls.append((wait_seconds, duration_hours))
+
+    async def fake_save(*args):
+        return None
+
+    monkeypatch.setattr(main, "idle_auto_close", fake_close)
+    monkeypatch.setattr(main, "save_json", fake_save)
+
+    await main.markidle.callback(inter, duration_hours=requested_hours)
+    await asyncio.sleep(0)
+
+    assert calls == [(expected_hours * 3600, expected_hours)]
+    assert main.idle_state["501"]["duration_hours"] == expected_hours
+    assert f"{expected_hours} hours" in inter.text()
+    sent = inter.channel.sent[-1]
+    assert sent["content"] == "<@42>"
+    assert "<@42>" not in sent["embed"].description
+    main.idle_tickets[501]["task"].cancel()
 
 
 async def test_on_message_ignores_direct_messages(monkeypatch):

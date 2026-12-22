@@ -257,6 +257,11 @@ async def test_trainingconfig_requires_admin():
     assert "Admin only" in inter.text()
 
 
+def test_markidle_duration_text():
+    assert main._idle_duration_text(1) == "1 hour"
+    assert main._idle_duration_text(24) == "24 hours"
+
+
 # ---------------------------------------------------------------------------
 # Ticket flow guards
 # ---------------------------------------------------------------------------
