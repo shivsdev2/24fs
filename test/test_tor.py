@@ -29,19 +29,23 @@ class FakeForum:
         return types.SimpleNamespace(thread=self.thread)
 
 
-def _fill_modal(modal, *, start, end):
+def _fill_modal(modal, *, start, end, timezone_name="GMT+0"):
     modal.roblox = types.SimpleNamespace(value="roblox-user")
     modal.reason = types.SimpleNamespace(value="Personal leave")
     modal.start_date = types.SimpleNamespace(value=start)
     modal.end_date = types.SimpleNamespace(value=end)
-    modal.timezone = types.SimpleNamespace(value="UTC")
+    modal.timezone = types.SimpleNamespace(value=timezone_name)
 
 
 def test_tor_datetime_parses_timezone_and_rejects_bad_input():
-    parsed = main._tor_parse_datetime("2027-01-02 12:30", "Asia/Kolkata")
-    assert parsed.utcoffset().total_seconds() == 5.5 * 3600
+    parsed = main._tor_parse_datetime("2027-01-02 12:30", "GMT+7")
+    assert parsed.utcoffset().total_seconds() == 7 * 3600
+    fractional = main._tor_parse_datetime("2027-01-02 12:30", "GMT+5:30")
+    assert fractional.utcoffset().total_seconds() == 5.5 * 3600
     with pytest.raises(ValueError):
-        main._tor_parse_datetime("tomorrow", "UTC")
+        main._tor_parse_datetime("tomorrow", "GMT+7")
+    with pytest.raises(ValueError):
+        main._tor_parse_datetime("2027-01-02 12:30", "GMT+15")
 
 
 def test_tor_helpers_match_roles_tags_and_nickname_limits():
@@ -149,7 +153,7 @@ async def test_applytor_modal_creates_accepted_post_and_sets_prefix(monkeypatch)
     assert record["reason"] == "Personal leave"
     assert record["start_date_input"] == start
     assert record["end_date_input"] == end
-    assert record["timezone"] == "UTC"
+    assert record["timezone"] == "GMT+0"
     assert record["notes"] == "Some notes"
     assert record["duration_category"] == "1-3 days"
     assert interaction.user.nick == "[LOA]tester"
@@ -166,12 +170,15 @@ async def test_applytor_unknown_end_uses_unknown_duration_tag(monkeypatch):
     monkeypatch.setattr(main, "save_json", _save)
     start = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
     modal = main.TORApplicationModal(None)
-    _fill_modal(modal, start=start, end="Idk how much time.")
+    assert modal.end_date.required is False
+    assert "GMT+7" in modal.timezone.placeholder
+    _fill_modal(modal, start=start, end="")
 
     await modal.on_submit(interaction)
 
     record = main.tor_requests["7001"]
     assert record["duration_category"] == "Idk how much time."
+    assert record["end_date_input"] == ""
     assert record["end_timestamp"] is None
     assert forum.created[0]["applied_tags"] == [forum.available_tags[2]]
     assert interaction.user.nick == "[LOA]tester"

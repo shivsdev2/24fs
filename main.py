@@ -8,7 +8,7 @@ import shutil
 import asyncio
 import math
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Tuple
 import io
 import aiohttp
@@ -19,7 +19,6 @@ import sys
 import sqlite3
 import threading
 from collections import OrderedDict
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import inspect
 import gc
 import re
@@ -4026,13 +4025,22 @@ def _tor_format_remaining(seconds: float) -> str:
 def _tor_parse_datetime(value: str, timezone_name: str) -> datetime:
     try:
         local_time = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M")
-        zone = ZoneInfo(timezone_name.strip())
-    except (ValueError, ZoneInfoNotFoundError) as error:
-        raise ValueError("Use YYYY-MM-DD HH:MM and an IANA timezone such as Asia/Kolkata.") from error
-    aware_time = local_time.replace(tzinfo=zone)
-    if aware_time.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) != local_time:
-        raise ValueError("That local time does not exist in the selected timezone.")
-    return aware_time
+    except ValueError as error:
+        raise ValueError("Use the date/time format YYYY-MM-DD HH:MM.") from error
+
+    match = re.fullmatch(r"GMT(?:([+-])(\d{1,2})(?::?(\d{2}))?)?", timezone_name.strip(), re.IGNORECASE)
+    if not match:
+        raise ValueError("Use a GMT offset such as GMT+7, GMT-4, or GMT+5:30.")
+    sign_text, hours_text, minutes_text = match.groups()
+    sign = -1 if sign_text == "-" else 1
+    hours = int(hours_text or 0)
+    minutes = int(minutes_text or 0)
+    offset_minutes = sign * (hours * 60 + minutes)
+    if minutes > 59 or offset_minutes < -12 * 60 or offset_minutes > 14 * 60:
+        raise ValueError("GMT offsets must be between GMT-12 and GMT+14.")
+    if abs(offset_minutes) == 14 * 60 and minutes:
+        raise ValueError("GMT+14 cannot include extra minutes.")
+    return local_time.replace(tzinfo=timezone(timedelta(minutes=offset_minutes)))
 
 
 def _tor_prefixed_nickname(member) -> str:
@@ -4121,13 +4129,13 @@ class TORApplicationModal(discord.ui.Modal):
         )
         self.end_date = TextInput(
             label="End Date",
-            placeholder="YYYY-MM-DD HH:MM or Idk how much time.",
-            required=True,
+            placeholder="YYYY-MM-DD HH:MM; leave empty if not fixed",
+            required=False,
             max_length=30,
         )
         self.timezone = TextInput(
-            label="Timezone",
-            placeholder="IANA name, e.g. Asia/Kolkata",
+            label="GMT Timezone",
+            placeholder="e.g. GMT+7 or GMT+5:30",
             required=True,
             max_length=100,
         )
@@ -4145,7 +4153,7 @@ class TORApplicationModal(discord.ui.Modal):
             await interaction.response.send_message(f"❌ {error}", ephemeral=True)
             return
         end_date_input = self.end_date.value.strip()
-        unknown_end = end_date_input.casefold() in {
+        unknown_end = not end_date_input or end_date_input.casefold() in {
             "unknown", "idk", "idk how much time", "idk how much time.", "not sure",
         }
         try:
@@ -4181,7 +4189,7 @@ class TORApplicationModal(discord.ui.Modal):
         embed.add_field(name="Roblox", value=self.roblox.value, inline=True)
         embed.add_field(name="Reason", value=self.reason.value, inline=False)
         embed.add_field(name="Start Date", value=self.start_date.value, inline=True)
-        embed.add_field(name="End Date", value=end_date_input, inline=True)
+        embed.add_field(name="End Date", value=end_date_input or "Not specified", inline=True)
         embed.add_field(name="Timezone", value=self.timezone.value, inline=True)
         embed.add_field(name="Notes", value=self.notes_text.strip() or "None", inline=False)
         embed.add_field(name="Duration", value=duration_category, inline=True)
