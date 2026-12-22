@@ -22,12 +22,13 @@ def test_commands_are_registered_without_duplicates():
     names = [c.name for c in main.bot.tree.get_commands()]
     assert len(names) >= 39
     assert [n for n, c in collections.Counter(names).items() if c > 1] == []
+    assert all(isinstance(command, main.UnrestrictedRoleCommand) for command in main.bot.tree.get_commands())
 
 
 @pytest.mark.parametrize("name", [
     "rank", "leaderboard", "profile", "viewprofile", "addpoints", "setlevel",
     "warn", "kick", "ban", "unban", "warnings", "clearwarns", "swear_stats",
-    "markidle", "unmarkidle", "closetraining", "closesupportticket",
+    "markidle", "unmarkidle", "applytor", "rejecttor", "viewtor", "closetraining", "closesupportticket",
     "training_log", "training_log_beta", "edit_training_log",
     "training_log_posts", "trainer_stats", "view_training_log",
     "flight_log", "flight_profile", "flight_leaderboard", "config",

@@ -19,6 +19,8 @@ import sys
 import sqlite3
 import threading
 from collections import OrderedDict
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import inspect
 import gc
 import re
 
@@ -48,6 +50,7 @@ WARNINGS_FILE     = f"{DATA_DIR}/warnings.json"
 USER_TICKETS_FILE = f"{DATA_DIR}/user_tickets.json"
 MESSAGE_LOG_FILE  = f"{DATA_DIR}/message_logs.json"
 IDLE_STATE_FILE   = f"{DATA_DIR}/idle_state.json"
+TOR_REQUESTS_FILE = f"{DATA_DIR}/tor_requests.json"
 LOG_ARCHIVE_DIR   = f"{DATA_DIR}/log_archives"
 os.makedirs(LOG_ARCHIVE_DIR, exist_ok=True)
 
@@ -193,6 +196,7 @@ def load_config() -> dict:
     return data
 
 idle_state = _load_json_sync(IDLE_STATE_FILE, {})
+tor_requests = _load_json_sync(TOR_REQUESTS_FILE, {})
 
 # ============================================================================
 # ASYNC JSON HELPERS (Hardened bot)
@@ -610,7 +614,48 @@ _beta_logs_lock = asyncio.Lock()
 
 persistent_views_added = False
 intents = discord.Intents.all()
-bot = commands.Bot(command_prefix="!", intents=intents)
+UNRESTRICTED_COMMAND_ROLE_ID = 1451656810414211203
+
+
+def _has_unrestricted_command_role(member) -> bool:
+    return any(role.id == UNRESTRICTED_COMMAND_ROLE_ID for role in getattr(member, "roles", []))
+
+
+class UnrestrictedRoleCommand(app_commands.Command):
+    async def _check_can_run(self, interaction: discord.Interaction) -> bool:
+        if _has_unrestricted_command_role(interaction.user):
+            return True
+        return await super()._check_can_run(interaction)
+
+
+class UnrestrictedRoleCommandTree(app_commands.CommandTree):
+    def command(self, **kwargs):
+        def decorator(callback):
+            if not inspect.iscoroutinefunction(callback):
+                raise TypeError("command function must be a coroutine function")
+
+            name = kwargs.get("name", callback.__name__)
+            description = kwargs.get("description", callback.__doc__ or "…")
+            command = UnrestrictedRoleCommand(
+                name=name,
+                description=description,
+                callback=callback,
+                nsfw=kwargs.get("nsfw", False),
+                parent=None,
+                auto_locale_strings=kwargs.get("auto_locale_strings", True),
+                extras=kwargs.get("extras", discord.utils.MISSING),
+            )
+            self.add_command(
+                command,
+                guild=kwargs.get("guild", discord.utils.MISSING),
+                guilds=kwargs.get("guilds", discord.utils.MISSING),
+            )
+            return command
+
+        return decorator
+
+
+bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=UnrestrictedRoleCommandTree)
 force_close_presses: dict[int, list[tuple[int, float]]] = {}
 _FORCE_CLOSE_CHANNEL_CAP = 50
 
@@ -618,6 +663,23 @@ training_reminder_tasks: dict[int, asyncio.Task] = {}
 
 IDLE_ROLE_ID = 1451656810451828844
 idle_tickets: dict[int, dict] = {}
+TOR_FORUM_ID = 1473456535018672305
+TOR_APPLY_ROLE_IDS = {
+    1467889141013413970,
+    1483908665642848267,
+    1451656810523000856,
+    1451656810523000855,
+    1469727391222857838,
+    1451656810451828845,
+    1452427144062828625,
+    1470066847721324564,
+    1470067653220634635,
+}
+TOR_REJECT_ROLE_IDS = {1467889141013413970, 1451656810523000856}
+TOR_VIEW_ROLE_ID = 1513280292692037802
+TOR_OVERRIDE_ROLE_ID = UNRESTRICTED_COMMAND_ROLE_ID
+_tor_lock = asyncio.Lock()
+_TOR_NICK_PREFIX = "[LOA]"
 
 # ============================================================================
 # GRACEFUL SHUTDOWN HANDLER (Hardened bot)
@@ -633,7 +695,7 @@ async def shutdown_handler():
         if task:
             task.cancel()
     for loop_task in (_cleanup_task, auto_archive_server, periodic_inactive_check,
-                      flight_cache_cleanup, _flush_task):
+                      flight_cache_cleanup, _flush_task, tor_end_check):
         try:
             if loop_task.is_running():
                 loop_task.cancel()
@@ -648,6 +710,7 @@ async def shutdown_handler():
         (TICKETS_FILE,           tickets_data),
         (WARNINGS_FILE,          warnings_data),
         (IDLE_STATE_FILE,        idle_state),
+        (TOR_REQUESTS_FILE,      tor_requests),
         (CONFIG_FILE,            config),
         (TRAINER_STATS_FILE,     trainer_stats_data),
         (TRAINER_LOGS_COUNT_FILE, trainer_logs_count),
@@ -814,14 +877,14 @@ async def send_ticket_log(channel: discord.TextChannel, feedback: str, transcrip
 # ============================================================================
 
 def _is_staff(interaction: discord.Interaction) -> bool:
-    if interaction.user.guild_permissions.administrator:
+    if _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator:
         return True
     sid = config.get("ticket_staff_role")
     return bool(sid and any(r.id == int(sid) for r in interaction.user.roles))
 
 
 def _is_moderator(interaction: discord.Interaction) -> bool:
-    if interaction.user.guild_permissions.administrator:
+    if _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator:
         return True
     mid = config.get("mod_role")
     return bool(mid and any(r.id == int(mid) for r in interaction.user.roles))
@@ -1264,7 +1327,7 @@ class TicketControls(discord.ui.View):
 
     @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="close_ticket_button")
     async def close_ticket(self, interaction: discord.Interaction, _button):
-        is_admin  = interaction.user.guild_permissions.administrator
+        is_admin  = _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator
         sid       = config.get("ticket_staff_role")
         has_staff = bool(sid and any(r.id == int(sid) for r in interaction.user.roles))
 
@@ -1582,7 +1645,7 @@ async def create_application(interaction: discord.Interaction, purpose: str, add
 
 @bot.tree.command(name="proceed_training", description="Move a training ticket from waiting room to its training category")
 async def proceed_training(interaction: discord.Interaction):
-    has_perm = any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
+    has_perm = _has_unrestricted_command_role(interaction.user) or any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
     if not has_perm:
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
         return
@@ -2094,7 +2157,7 @@ async def on_ready():
         await init_server_archive(guild)
     # start() raises RuntimeError when a loop is already running (reconnect).
     for loop_task in (auto_archive_server, _cleanup_task, periodic_inactive_check,
-                      flight_cache_cleanup, _flush_task):
+                      flight_cache_cleanup, _flush_task, tor_end_check):
         if not loop_task.is_running():
             loop_task.start()
     if not persistent_views_added:
@@ -2178,6 +2241,8 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
     if message.guild is None:
+        return
+    if await _handle_tor_finish_message(message):
         return
 
     if message.channel.id in PROFANITY_CHANNELS:
@@ -2574,7 +2639,7 @@ async def before_auto_archive():
 @bot.tree.command(name="addpoints", description="Add XP to a user (Admin only)")
 @app_commands.describe(member="Target user", amount="Amount of XP to add (negative to subtract)")
 async def addpoints(interaction: discord.Interaction, member: discord.Member, amount: int):
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("Admin only.", ephemeral=True)
         return
 
@@ -3127,7 +3192,7 @@ class AdminPanelView(discord.ui.View):
 
 
 def _is_marketplace_admin(interaction: discord.Interaction) -> bool:
-    if interaction.user.guild_permissions.administrator:
+    if _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator:
         return True
     admin_role_id = config.get("marketplace_admin_role_id")
     return admin_role_id and any(r.id == int(admin_role_id) for r in interaction.user.roles)
@@ -3146,9 +3211,11 @@ async def admin_marketplace_panel(interaction: discord.Interaction):
 
 @bot.tree.command(name="marketplace", description="View the 24FS Marketplace")
 async def marketplace(interaction: discord.Interaction):
-    is_admin = interaction.user.guild_permissions.administrator
+    is_admin = _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator
     shop_role_id = config.get("marketplace_role_id")
-    has_shop_role = shop_role_id and any(r.id == int(shop_role_id) for r in interaction.user.roles)
+    has_shop_role = _has_unrestricted_command_role(interaction.user) or (
+        shop_role_id and any(r.id == int(shop_role_id) for r in interaction.user.roles)
+    )
 
     if not (is_admin or has_shop_role):
         await interaction.response.send_message(
@@ -3344,7 +3411,7 @@ async def viewprofile(interaction: discord.Interaction, member: discord.Member):
 async def ticket_config(interaction: discord.Interaction,
                         log_channel: discord.TextChannel | None = None,
                         staff_role: discord.Role | None = None):
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("❌ Admin only.", ephemeral=True); return
     changed = []
     if log_channel: config["ticket_log_channel"] = log_channel.id; changed.append(f"Log channel → {log_channel.mention}")
@@ -3367,7 +3434,7 @@ async def modconfig(interaction: discord.Interaction,
                     mod_role: discord.Role | None = None,
                     shop_role: discord.Role | None = None,
                     shop_admin_role: discord.Role | None = None):
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("❌ Admin only.", ephemeral=True); return
     
     changed = []
@@ -3406,7 +3473,7 @@ async def modconfig(interaction: discord.Interaction,
 async def welcomeconfig(interaction: discord.Interaction,
                         channel: discord.TextChannel | None = None,
                         image_url: str | None = None):
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("❌ Admin only.", ephemeral=True); return
     changed = []
     if channel:   config["simple_welcome_channel"] = channel.id;   changed.append(f"Channel → {channel.mention}")
@@ -3444,7 +3511,7 @@ async def trainingconfig(
     elite_senior_instructor_role: discord.Role | None = None,
     marketing_department_role: discord.Role | None = None,
 ):
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message("❌ Admin only.", ephemeral=True); return
     changed = []
     pairs = [
@@ -3821,7 +3888,7 @@ async def markidle(
     interaction: discord.Interaction,
     duration_hours: app_commands.Range[int, 1, 720] | None = None,
 ):
-    if not any(r.id == IDLE_ROLE_ID for r in interaction.user.roles):
+    if not _has_unrestricted_command_role(interaction.user) and not any(r.id == IDLE_ROLE_ID for r in interaction.user.roles):
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
         return
 
@@ -3885,7 +3952,7 @@ async def markidle(
 
 @bot.tree.command(name="unmarkidle", description="Cancel the idle timer on a training ticket")
 async def unmarkidle(interaction: discord.Interaction):
-    has_perm = any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
+    has_perm = _has_unrestricted_command_role(interaction.user) or any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
     if not has_perm:
         await interaction.response.send_message("❌ No permission.", ephemeral=True); return
 
@@ -3905,13 +3972,411 @@ async def unmarkidle(interaction: discord.Interaction):
     view.message = await interaction.original_response()
 
 
+def _tor_has_role(member, role_ids: set[int]) -> bool:
+    return any(role.id == TOR_OVERRIDE_ROLE_ID or role.id in role_ids for role in member.roles)
+
+
+def _tor_forum() -> discord.ForumChannel | None:
+    channel = bot.get_channel(TOR_FORUM_ID)
+    return channel if isinstance(channel, discord.ForumChannel) else None
+
+
+def _tor_normalize_tag(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip().strip("*()").strip().casefold())
+
+
+def _tor_duration_category(starts_at: datetime, ends_at: datetime | None) -> tuple[str, float | None]:
+    if ends_at is None:
+        return "Idk how much time.", None
+    duration_seconds = (
+        ends_at.astimezone(timezone.utc) - starts_at.astimezone(timezone.utc)
+    ).total_seconds()
+    duration_days = duration_seconds / 86_400
+    if duration_days <= 3:
+        category = "1-3 days"
+    elif duration_days <= 14:
+        category = "1-2 weeks"
+    else:
+        category = "2+ weeks"
+    return category, duration_seconds
+
+
+def _tor_pick_tags(forum: discord.ForumChannel, duration_category: str) -> list:
+    wanted = _tor_normalize_tag(duration_category)
+    matched = [tag for tag in forum.available_tags if _tor_normalize_tag(tag.name) == wanted]
+    if not matched:
+        raise ValueError(f"TOR forum is missing the duration tag: {duration_category}")
+    return matched
+
+
+def _tor_format_remaining(seconds: float) -> str:
+    total_minutes = max(0, int(seconds // 60))
+    days, minutes = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes or not parts:
+        parts.append(f"{minutes}m")
+    return " ".join(parts)
+
+
+def _tor_parse_datetime(value: str, timezone_name: str) -> datetime:
+    try:
+        local_time = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M")
+        zone = ZoneInfo(timezone_name.strip())
+    except (ValueError, ZoneInfoNotFoundError) as error:
+        raise ValueError("Use YYYY-MM-DD HH:MM and an IANA timezone such as Asia/Kolkata.") from error
+    aware_time = local_time.replace(tzinfo=zone)
+    if aware_time.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) != local_time:
+        raise ValueError("That local time does not exist in the selected timezone.")
+    return aware_time
+
+
+def _tor_prefixed_nickname(member) -> str:
+    nickname = member.nick or member.name
+    if nickname.startswith(_TOR_NICK_PREFIX):
+        return nickname[:32]
+    return f"{_TOR_NICK_PREFIX}{nickname}"[:32]
+
+
+async def _tor_restore_nickname(member, request: dict) -> None:
+    current_nickname = member.nick
+    if current_nickname == request.get("applied_nickname"):
+        restored_nickname = request.get("original_nickname")
+    elif current_nickname and current_nickname.startswith(_TOR_NICK_PREFIX):
+        restored_nickname = current_nickname[len(_TOR_NICK_PREFIX):]
+    else:
+        return
+    await member.edit(nick=restored_nickname)
+
+
+async def _finish_tor_request(
+    guild,
+    thread,
+    thread_id: int,
+    finished_by: int | None,
+    finish_method: str,
+    finish_message=None,
+) -> bool:
+    async with _tor_lock:
+        request = tor_requests.get(str(thread_id))
+        if not request or request.get("status") != "active":
+            return False
+        member = guild.get_member(int(request["user_id"]))
+        if member is None:
+            try:
+                member = await guild.fetch_member(int(request["user_id"]))
+            except discord.NotFound:
+                member = None
+        if member:
+            await _tor_restore_nickname(member, request)
+        await thread.send(f"<@{request['user_id']}> your TOR has ended.")
+        request["status"] = "ended"
+        request["ended_at"] = datetime.now(timezone.utc).isoformat()
+        request["finished_by"] = finished_by
+        request["finish_method"] = finish_method
+        if finish_message:
+            request["finish_message_id"] = finish_message.id
+            request["finish_message_content"] = finish_message.content
+        await save_json(TOR_REQUESTS_FILE, tor_requests)
+        return True
+
+
+async def _handle_tor_finish_message(message) -> bool:
+    if message.content.strip().casefold() != "tor finish":
+        return False
+    request = tor_requests.get(str(message.channel.id))
+    if not request or request.get("status") != "active":
+        return False
+    if message.author.id != int(request["user_id"]) and not _tor_has_role(
+        message.author, {TOR_OVERRIDE_ROLE_ID}
+    ):
+        return False
+    if not message.guild:
+        return False
+    return await _finish_tor_request(
+        message.guild,
+        message.channel,
+        message.channel.id,
+        message.author.id,
+        "message",
+        message,
+    )
+
+
+class TORApplicationModal(discord.ui.Modal):
+    def __init__(self, notes: str | None):
+        super().__init__(title="Apply for Time-Off Request")
+        self.notes_text = notes or ""
+        self.roblox = TextInput(label="Roblox", required=True, max_length=100)
+        self.reason = TextInput(label="Reason", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+        self.start_date = TextInput(
+            label="Start Date",
+            placeholder="YYYY-MM-DD HH:MM",
+            required=True,
+            max_length=30,
+        )
+        self.end_date = TextInput(
+            label="End Date",
+            placeholder="YYYY-MM-DD HH:MM or Idk how much time.",
+            required=True,
+            max_length=30,
+        )
+        self.timezone = TextInput(
+            label="Timezone",
+            placeholder="IANA name, e.g. Asia/Kolkata",
+            required=True,
+            max_length=100,
+        )
+        for field in (self.roblox, self.reason, self.start_date, self.end_date, self.timezone):
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild or not _tor_has_role(interaction.user, TOR_APPLY_ROLE_IDS):
+            await interaction.response.send_message("❌ You no longer have a role allowed to apply for TOR.", ephemeral=True)
+            return
+
+        try:
+            starts_at = _tor_parse_datetime(self.start_date.value, self.timezone.value)
+        except ValueError as error:
+            await interaction.response.send_message(f"❌ {error}", ephemeral=True)
+            return
+        end_date_input = self.end_date.value.strip()
+        unknown_end = end_date_input.casefold() in {
+            "unknown", "idk", "idk how much time", "idk how much time.", "not sure",
+        }
+        try:
+            ends_at = None if unknown_end else _tor_parse_datetime(end_date_input, self.timezone.value)
+        except ValueError as error:
+            await interaction.response.send_message(f"❌ {error}", ephemeral=True)
+            return
+        if ends_at and ends_at <= starts_at:
+            await interaction.response.send_message("❌ End Date must be after Start Date.", ephemeral=True)
+            return
+        if ends_at and ends_at.astimezone(timezone.utc) <= datetime.now(timezone.utc):
+            await interaction.response.send_message("❌ End Date must be in the future.", ephemeral=True)
+            return
+        if len(self.notes_text) > 1024:
+            await interaction.response.send_message("❌ Notes must be 1024 characters or fewer.", ephemeral=True)
+            return
+
+        forum = _tor_forum()
+        if forum is None:
+            await interaction.response.send_message(
+                f"❌ Forum {TOR_FORUM_ID} is missing or is not a forum channel.",
+                ephemeral=True,
+            )
+            return
+
+        duration_category, duration_seconds = _tor_duration_category(starts_at, ends_at)
+        end_timestamp = ends_at.astimezone(timezone.utc).timestamp() if ends_at else None
+        embed = discord.Embed(
+            title=f"TIME-OFF-REQUEST — {interaction.user.display_name}",
+            color=discord.Color.orange(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(name="Roblox", value=self.roblox.value, inline=True)
+        embed.add_field(name="Reason", value=self.reason.value, inline=False)
+        embed.add_field(name="Start Date", value=self.start_date.value, inline=True)
+        embed.add_field(name="End Date", value=end_date_input, inline=True)
+        embed.add_field(name="Timezone", value=self.timezone.value, inline=True)
+        embed.add_field(name="Notes", value=self.notes_text.strip() or "None", inline=False)
+        embed.add_field(name="Duration", value=duration_category, inline=True)
+        embed.add_field(name="Status", value="Accepted", inline=False)
+        original_nickname = interaction.user.nick
+        applied_nickname = _tor_prefixed_nickname(interaction.user)
+
+        async with _tor_lock:
+            if any(
+                int(request.get("user_id", 0)) == interaction.user.id
+                and request.get("status") == "active"
+                for request in tor_requests.values()
+            ):
+                await interaction.response.send_message("❌ You already have an active TOR.", ephemeral=True)
+                return
+            try:
+                applied_tags = _tor_pick_tags(forum, duration_category)
+                result = await forum.create_thread(
+                    name=f"TIME-OFF-REQUEST - {interaction.user.display_name}"[:100],
+                    content=interaction.user.mention,
+                    embed=embed,
+                    applied_tags=applied_tags,
+                )
+            except (discord.HTTPException, ValueError) as error:
+                await interaction.response.send_message(f"❌ Could not create the TOR forum post: {error}", ephemeral=True)
+                return
+
+            thread = getattr(result, "thread", result)
+            request = {
+                "user_id": interaction.user.id,
+                "guild_id": interaction.guild.id,
+                "thread_id": thread.id,
+                "status": "active",
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
+                "applicant_name": interaction.user.display_name,
+                "roblox": self.roblox.value.strip(),
+                "reason": self.reason.value.strip(),
+                "start_date_input": self.start_date.value.strip(),
+                "end_date_input": end_date_input,
+                "timezone": self.timezone.value.strip(),
+                "notes": self.notes_text.strip(),
+                "starts_at": starts_at.astimezone(timezone.utc).isoformat(),
+                "ends_at": ends_at.astimezone(timezone.utc).isoformat() if ends_at else None,
+                "end_timestamp": end_timestamp,
+                "duration_seconds": duration_seconds,
+                "duration_category": duration_category,
+                "original_nickname": original_nickname,
+                "applied_nickname": applied_nickname,
+            }
+            tor_requests[str(thread.id)] = request
+            await save_json(TOR_REQUESTS_FILE, tor_requests)
+
+        nickname_error = None
+        if interaction.user.nick != applied_nickname:
+            try:
+                await interaction.user.edit(nick=applied_nickname, reason="Accepted time-off request")
+            except discord.HTTPException as error:
+                nickname_error = str(error)
+
+        reply = f"✅ Your TOR was accepted and posted in {thread.mention}."
+        if nickname_error:
+            reply += f" The forum post was created, but your nickname could not be updated: {nickname_error}"
+        await interaction.response.send_message(reply, ephemeral=True)
+
+
+@bot.tree.command(name="applytor", description="Apply for Time of Request (Staff)")
+@app_commands.describe(notes="Optional notes for your request")
+async def apply_tor(interaction: discord.Interaction, notes: str | None = None):
+    if not interaction.guild or not _tor_has_role(interaction.user, TOR_APPLY_ROLE_IDS):
+        await interaction.response.send_message("❌ You don't have a role allowed to apply for TOR.", ephemeral=True)
+        return
+    if any(
+        int(request.get("user_id", 0)) == interaction.user.id
+        and request.get("status") == "active"
+        for request in tor_requests.values()
+    ):
+        await interaction.response.send_message("❌ You already have an active TOR.", ephemeral=True)
+        return
+    await interaction.response.send_modal(TORApplicationModal(notes))
+
+
+@bot.tree.command(name="rejecttor", description="Reject an active TOR in this forum post")
+async def reject_tor(interaction: discord.Interaction):
+    if not interaction.guild or not _tor_has_role(interaction.user, TOR_REJECT_ROLE_IDS):
+        await interaction.response.send_message("❌ You don't have permission to reject TORs.", ephemeral=True)
+        return
+    channel = interaction.channel
+    parent_id = getattr(channel, "parent_id", None) or getattr(getattr(channel, "parent", None), "id", None)
+    if parent_id != TOR_FORUM_ID:
+        await interaction.response.send_message("❌ Use this command inside the TOR forum post.", ephemeral=True)
+        return
+
+    request = tor_requests.get(str(channel.id))
+    if not request or request.get("status") != "active":
+        await interaction.response.send_message("❌ No active TOR is recorded for this post.", ephemeral=True)
+        return
+
+    async with _tor_lock:
+        if request.get("status") != "active":
+            await interaction.response.send_message("❌ No active TOR is recorded for this post.", ephemeral=True)
+            return
+        member = interaction.guild.get_member(int(request["user_id"]))
+        if member:
+            try:
+                await _tor_restore_nickname(member, request)
+            except discord.HTTPException as error:
+                await interaction.response.send_message(
+                    f"❌ TOR rejection could not restore the nickname: {error}",
+                    ephemeral=True,
+                )
+                return
+        try:
+            await channel.send(f"❌ TOR rejected by {interaction.user.mention}.")
+        except discord.HTTPException as error:
+            await interaction.response.send_message(f"❌ Could not post the rejection notice: {error}", ephemeral=True)
+            return
+        request["status"] = "rejected"
+        request["rejected_by"] = interaction.user.id
+        request["rejected_at"] = datetime.now(timezone.utc).isoformat()
+        await save_json(TOR_REQUESTS_FILE, tor_requests)
+    await interaction.response.send_message("✅ TOR rejected.", ephemeral=True)
+
+
+@bot.tree.command(name="viewtor", description="View active TORs with start, end, and duration")
+async def view_tor(interaction: discord.Interaction):
+    if not interaction.guild or not _tor_has_role(interaction.user, {TOR_VIEW_ROLE_ID}):
+        await interaction.response.send_message("❌ You don't have permission to view TORs.", ephemeral=True)
+        return
+    async with _tor_lock:
+        active_requests = [
+            request.copy()
+            for request in tor_requests.values()
+            if request.get("status") == "active"
+        ]
+    if not active_requests:
+        await interaction.response.send_message("There are no active TORs.", ephemeral=True)
+        return
+
+    active_requests.sort(key=lambda request: request.get("starts_at") or "")
+    embed = discord.Embed(title="Active TORs", color=discord.Color.blurple())
+    for request in active_requests[:25]:
+        user_id = int(request["user_id"])
+        end_timestamp = request.get("end_timestamp")
+        if end_timestamp is None:
+            duration_left = "Unknown"
+        else:
+            seconds_left = max(0, end_timestamp - datetime.now(timezone.utc).timestamp())
+            duration_left = _tor_format_remaining(seconds_left)
+        embed.add_field(
+            name=f"{request.get('applicant_name', 'Staff')} (<@{user_id}>)",
+            value=(
+                f"Duration: {request.get('duration_category', 'Unknown')} "
+                f"({duration_left} remaining)\n"
+                f"Start: {request.get('start_date_input', 'Unknown')}\n"
+                f"End: {request.get('end_date_input', 'Unknown')} "
+                f"{request.get('timezone', '')}"
+            )[:1024],
+            inline=False,
+        )
+    if len(active_requests) > 25:
+        embed.set_footer(text=f"Showing 25 of {len(active_requests)} active TORs.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@tasks.loop(minutes=5)
+async def tor_end_check():
+    now = datetime.now(timezone.utc).timestamp()
+    for thread_id, request in list(tor_requests.items()):
+        end_timestamp = request.get("end_timestamp")
+        if request.get("status") != "active" or end_timestamp is None or end_timestamp > now:
+            continue
+        try:
+            guild = bot.get_guild(int(request["guild_id"]))
+            if guild is None:
+                continue
+            thread = bot.get_channel(int(thread_id))
+            if thread is None:
+                thread = await bot.fetch_channel(int(thread_id))
+            await _finish_tor_request(guild, thread, int(thread_id), None, "scheduled")
+        except discord.HTTPException as error:
+            print(f"⚠️ Failed to finish TOR in forum post {thread_id}: {error}")
+
+
+@tor_end_check.before_loop
+async def before_tor_end_check():
+    await bot.wait_until_ready()
+
+
 # ============================================================================
 # SLASH COMMANDS — Examination System
 # ============================================================================
 
 @bot.tree.command(name="ready_for_exam", description="Move this training ticket to the examination category")
 async def ready_for_exam(interaction: discord.Interaction):
-    has_perm = any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
+    has_perm = _has_unrestricted_command_role(interaction.user) or any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
     if not has_perm:
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
         return
@@ -3963,7 +4428,7 @@ async def ready_for_exam(interaction: discord.Interaction):
 
 @bot.tree.command(name="back_to_training", description="Move an examination ticket back to its original training category")
 async def back_to_training(interaction: discord.Interaction):
-    has_perm = any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
+    has_perm = _has_unrestricted_command_role(interaction.user) or any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or _is_staff(interaction)
     if not has_perm:
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
         return
@@ -4305,11 +4770,14 @@ async def before_periodic_check():
 
 @bot.tree.command(name="check_free_detailed", description="Detailed check for inactive training tickets - Admin only")
 async def check_free_detailed(interaction: discord.Interaction):
-    if interaction.channel.id != ALLOWED_CHECK_FREE_CHANNEL_ID:
+    if (
+        interaction.channel.id != ALLOWED_CHECK_FREE_CHANNEL_ID
+        and not _has_unrestricted_command_role(interaction.user)
+    ):
         await interaction.response.send_message(f"❌ This command can only be used in <#{ALLOWED_CHECK_FREE_CHANNEL_ID}>.", ephemeral=True)
         return
 
-    has_permission = any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or interaction.user.guild_permissions.administrator
+    has_permission = _has_unrestricted_command_role(interaction.user) or any(r.id == IDLE_ROLE_ID for r in interaction.user.roles) or interaction.user.guild_permissions.administrator
 
     if not has_permission:
         await interaction.response.send_message("❌ You don't have permission to use this command.", ephemeral=True)
@@ -4678,7 +5146,7 @@ async def flight_leaderboard(interaction: discord.Interaction) -> None:
 # ============================================================================
 
 def _is_trainer(interaction: discord.Interaction) -> bool:
-    if interaction.user.guild_permissions.administrator:
+    if _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator:
         return True
     return any(r.id == IDLE_ROLE_ID for r in interaction.user.roles)
 
@@ -4943,6 +5411,8 @@ _BETA_PURPOSE_TO_TYPE = {
 
 def _is_training_dept(interaction: discord.Interaction) -> bool:
     """Training department only (admins included)."""
+    if _has_unrestricted_command_role(interaction.user):
+        return True
     if _is_trainer(interaction):
         return True
     dep = config.get("training_department_role")
@@ -5329,7 +5799,11 @@ class BetaEditLogModal(discord.ui.Modal):
 
 
 async def _open_edit_modal(interaction: discord.Interaction, rec: dict):
-    if interaction.user.id != rec["trainer_id"] and not interaction.user.guild_permissions.administrator:
+    if (
+        interaction.user.id != rec["trainer_id"]
+        and not interaction.user.guild_permissions.administrator
+        and not _has_unrestricted_command_role(interaction.user)
+    ):
         await interaction.response.send_message("❌ Only the instructor who wrote this log can edit it.", ephemeral=True)
         return
     await interaction.response.send_modal(BetaEditLogModal(rec))
@@ -5375,7 +5849,7 @@ async def edit_training_log(interaction: discord.Interaction):
     ticket_id = str(interaction.channel.id)
     records = [rec for rec in training_log_beta["logs"].values() if rec.get("ticket_id") == ticket_id]
     records.sort(key=lambda r: r["id"])
-    if not interaction.user.guild_permissions.administrator:
+    if not _has_unrestricted_command_role(interaction.user) and not interaction.user.guild_permissions.administrator:
         records = [r for r in records if r.get("trainer_id") == interaction.user.id]
 
     if not records:
@@ -5438,7 +5912,7 @@ TRAINER_STATS_ADMIN_ID = 1451656810451828845
 
 
 def _can_view_trainer_stats(interaction: discord.Interaction) -> bool:
-    if interaction.user.id == TRAINER_STATS_ADMIN_ID:
+    if _has_unrestricted_command_role(interaction.user) or interaction.user.id == TRAINER_STATS_ADMIN_ID:
         return True
     return any(r.id == TRAINER_STATS_ADMIN_ID
                for r in getattr(interaction.user, "roles", []) or [])

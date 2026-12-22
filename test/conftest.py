@@ -29,6 +29,7 @@ STATEFUL = (
     "levels_data",
     "warnings_data",
     "idle_state",
+    "tor_requests",
     "training_logs_data",
     "training_log_beta",
     "trainer_stats_data",
@@ -54,6 +55,7 @@ def fresh_state():
     main.levels_data.clear()
     main.warnings_data.clear()
     main.idle_state.clear()
+    main.tor_requests.clear()
     main.training_logs_data.clear()
     main.trainer_stats_data.clear()
     main.trainer_logs_count.clear()
