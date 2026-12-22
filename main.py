@@ -133,6 +133,7 @@ DEFAULT_CONFIG = {
 # ============================================================================
 
 _levels_lock = asyncio.Lock()
+_ticket_create_lock = asyncio.Lock()
 _tickets_lock = asyncio.Lock()
 _warnings_lock = asyncio.Lock()
 _user_tickets_lock = asyncio.Lock()
@@ -153,16 +154,29 @@ def _load_json_sync(path: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except Exception as e:
+        backup = f"{path}.corrupt-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        try:
+            shutil.copy2(path, backup)
+            print(f"⚠️ Could not read {path}: {e}. Backup saved to {backup}")
+        except OSError:
+            print(f"⚠️ Could not read {path}: {e}")
         return default
 
 
 def _save_json_sync(path: str, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, separators=(",", ":"))
-    if os.path.getsize(tmp) > 0:
-        os.replace(tmp, path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+        if os.path.getsize(tmp) > 0:
+            os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 def load_config() -> dict:
@@ -718,6 +732,7 @@ async def shutdown_handler():
         (USER_TICKETS_FILE,      user_tickets_data),
         (MESSAGE_LOG_FILE,       message_logs),
         (SHOP_DATA_FILE,         shop_data),
+        (SHOP_ITEMS_FILE,        shop_items_data),
         (SWEAR_USERS_FILE,       swear_data),
     )
     try:
@@ -766,6 +781,9 @@ async def _cleanup_task():
                 to_del.append(ch_id)
         for ch_id in to_del:
             force_close_presses.pop(ch_id, None)
+        stale = [cid for cid, (ts, _) in _ticket_activity.items() if now - ts > 7 * 86400]
+        for cid in stale:
+            _ticket_activity.pop(cid, None)
     except Exception as e:
         print(f"⚠️ Cleanup task error: {e}")
 
@@ -1351,6 +1369,8 @@ class TicketControls(discord.ui.View):
                 force_close_presses.pop(ch_id, None)
                 entry = idle_tickets.pop(ch_id, None)
                 if entry: entry["task"].cancel()
+                reminder = training_reminder_tasks.pop(ch_id, None)
+                if reminder: reminder.cancel()
                 await _clear_idle_state(ch_id)
 
                 transcript_path = await build_transcript_file(interaction.channel)
@@ -1500,10 +1520,7 @@ class AddUserModal(discord.ui.Modal, title="Add User to Ticket"):
 async def create_ticket(interaction: discord.Interaction, purpose: str, additional_info: str = None) -> None:
     guild  = interaction.guild
     member = interaction.user
-
-    nums   = [int(c.name.split("-")[1]) for c in guild.channels
-              if c.name.startswith("ticket-") and c.name.split("-")[1].isdigit()]
-    number = (max(nums) + 1) if nums else 1
+    await interaction.response.defer(ephemeral=True)
 
     category = guild.get_channel(config.get("ticket_category") or 0)
     if not category:
@@ -1528,13 +1545,19 @@ async def create_ticket(interaction: discord.Interaction, purpose: str, addition
             if mr:
                 overwrites[mr] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
 
-    channel = await rate_limited_call(guild.create_text_channel, name=f"ticket-{number}", category=category, overwrites=overwrites)
-    async with _tickets_lock:
-        tickets_data[str(channel.id)] = {
-            "user_id": member.id, "purpose": purpose,
-            "created_at": datetime.now(timezone.utc).isoformat(), "status": "open",
-        }
-        await save_json(TICKETS_FILE, tickets_data)
+    async with _ticket_create_lock:
+        nums = [int(c.name.split("-")[1]) for c in guild.channels
+                if c.name.startswith("ticket-") and c.name.split("-")[1].isdigit()]
+        nums += [int(td["number"]) for td in tickets_data.values()
+                 if td.get("number") and "stage" not in td]
+        number = (max(nums) + 1) if nums else 1
+        channel = await rate_limited_call(guild.create_text_channel, name=f"ticket-{number}", category=category, overwrites=overwrites)
+        async with _tickets_lock:
+            tickets_data[str(channel.id)] = {
+                "user_id": member.id, "purpose": purpose, "number": number,
+                "created_at": datetime.now(timezone.utc).isoformat(), "status": "open",
+            }
+            await save_json(TICKETS_FILE, tickets_data)
     await record_ticket_creation(member.id, member.name, channel.id, channel.name, purpose, "support")
 
     desc = f"**Purpose:** {purpose}\n\n"
@@ -1545,16 +1568,13 @@ async def create_ticket(interaction: discord.Interaction, purpose: str, addition
                           color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
     embed.set_footer(text=f"Ticket created by {member.name}")
     await channel.send(member.mention, embed=embed, view=TicketControls())
-    await interaction.response.send_message(f"Ticket created: {channel.mention}", ephemeral=True)
+    await interaction.followup.send(f"Ticket created: {channel.mention}", ephemeral=True)
 
 
 async def create_application(interaction: discord.Interaction, purpose: str, additional_info: str = None) -> None:
     guild  = interaction.guild
     member = interaction.user
-
-    nums   = [int(c.name.split("-")[1]) for c in guild.channels
-              if c.name.startswith("training-") and c.name.split("-")[1].isdigit()]
-    number = (max(nums) + 1) if nums else 1
+    await interaction.response.defer(ephemeral=True)
 
     category = await _get_waiting_room_category(guild)
 
@@ -1575,18 +1595,25 @@ async def create_application(interaction: discord.Interaction, purpose: str, add
             role = guild.get_role(int(rid))
             if role:
                 overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
-    channel = await rate_limited_call(guild.create_text_channel, name=f"training-{number}", category=category, overwrites=overwrites)
-    async with _tickets_lock:
-        tickets_data[str(channel.id)] = {
-            "user_id": member.id,
-            "purpose": purpose,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "status": "open",
-            "last_instructor_ping": None,
-            "mode": "training",
-            "stage": "waiting"
-        }
-        await save_json(TICKETS_FILE, tickets_data)
+    async with _ticket_create_lock:
+        nums = [int(c.name.split("-")[1]) for c in guild.channels
+                if c.name.startswith("training-") and c.name.split("-")[1].isdigit()]
+        nums += [int(td["number"]) for td in tickets_data.values()
+                 if td.get("number") and "stage" in td]
+        number = (max(nums) + 1) if nums else 1
+        channel = await rate_limited_call(guild.create_text_channel, name=f"training-{number}", category=category, overwrites=overwrites)
+        async with _tickets_lock:
+            tickets_data[str(channel.id)] = {
+                "user_id": member.id,
+                "purpose": purpose,
+                "number": number,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "status": "open",
+                "last_instructor_ping": None,
+                "mode": "training",
+                "stage": "waiting"
+            }
+            await save_json(TICKETS_FILE, tickets_data)
     await record_ticket_creation(member.id, member.name, channel.id, channel.name, purpose, "training")
 
     desc = f"**Training Type:** {purpose}\n\n"
@@ -1635,7 +1662,7 @@ async def create_application(interaction: discord.Interaction, purpose: str, add
         ping_message = f"{ping_text} - A new training request is waiting in the **waiting room**.\nPlease review it and use `/proceed_training` to move it to the training category."
         await channel.send(ping_message)
 
-    await interaction.response.send_message(f"Training request created in waiting room: {channel.mention}", ephemeral=True)
+    await interaction.followup.send(f"Training request created in waiting room: {channel.mention}", ephemeral=True)
 
 
 # ============================================================================
@@ -2309,7 +2336,7 @@ async def on_message(message: discord.Message):
                 if ticket and ticket.get("status") == "open" and ticket.get("stage") == "training":
                     ticket["last_instructor_ping"] = datetime.now(timezone.utc).isoformat()
                     asyncio.create_task(save_json(TICKETS_FILE, tickets_data))
-            if ticket and ticket.get("stage") == "training":
+            if ticket and ticket.get("status") == "open" and ticket.get("stage") == "training":
                 t = training_reminder_tasks.pop(message.channel.id, None)
                 if t: t.cancel()
 
@@ -2858,6 +2885,9 @@ async def process_purchase(user: discord.Member, airline_id: str, item_id: str) 
 
 # ─── Marketplace entry view ────────────────────────────────────────────────
 
+_marketplace_panels: list = []
+
+
 class MarketplaceView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -2894,6 +2924,17 @@ class MarketplaceView(discord.ui.View):
             url="https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1",
         )
         self.add_item(button)
+
+    @staticmethod
+    async def refresh_panels() -> None:
+        for message in list(_marketplace_panels):
+            try:
+                await message.edit(view=MarketplaceView())
+            except Exception:
+                try:
+                    _marketplace_panels.remove(message)
+                except ValueError:
+                    pass
 
     async def select_callback(self, interaction: discord.Interaction):
         airline_id = interaction.data["values"][0]
@@ -3037,6 +3078,7 @@ class AddAirlineModal(discord.ui.Modal, title="Add Airline"):
             return
         shop_items_data[aid] = {"display_name": self.dname.value, "description": self.desc.value, "items": {}}
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
+        await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Add Airline", f"Added airline `{self.dname.value}` (`{aid}`)")
         await interaction.response.send_message(f"Airline `{self.dname.value}` added.", ephemeral=True)
 
@@ -3059,6 +3101,7 @@ class EditAirlineModal(discord.ui.Modal, title="Edit Airline"):
             airline["description"] = self.desc.value.strip()
             
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
+        await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Edit Airline", f"Edited airline `{aid}`. Display Name: `{airline['display_name']}`, Description: `{airline['description']}`")
         await interaction.response.send_message(f"Airline `{aid}` updated.", ephemeral=True)
 
@@ -3075,6 +3118,7 @@ class RemoveAirlineModal(discord.ui.Modal, title="Remove Airline"):
         dname = shop_items_data[aid].get("display_name", aid)
         del shop_items_data[aid]
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
+        await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Remove Airline", f"Removed entire airline `{dname}` (`{aid}`)")
         await interaction.response.send_message(f"Airline `{dname}` removed.", ephemeral=True)
 
@@ -3239,6 +3283,11 @@ async def marketplace(interaction: discord.Interaction):
     )
     embed.set_footer(text="All Purchases are final & no refunds will be issued.")
     await interaction.response.send_message(embed=embed, view=MarketplaceView())
+    try:
+        _marketplace_panels.append(await interaction.original_response())
+        del _marketplace_panels[:-5]
+    except Exception:
+        pass
 
 
 class ProfileView(discord.ui.View):
@@ -3802,6 +3851,7 @@ async def _do_close_training(channel: discord.TextChannel, closer_name: str, clo
     if t: t.cancel()
     entry = idle_tickets.pop(channel.id, None)
     if entry: entry["task"].cancel()
+    await _clear_idle_state(channel.id)
 
     try:
         creator = await guild.fetch_member(training["user_id"])
@@ -3847,6 +3897,8 @@ async def closesupportticket(interaction: discord.Interaction, ticket_number: in
         idle_state.pop(str(ch.id), None)
         asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
     if entry: entry["task"].cancel()
+    reminder = training_reminder_tasks.pop(ch.id, None)
+    if reminder: reminder.cancel()
 
     try:
         creator = await interaction.guild.fetch_member(ticket["user_id"])
@@ -4196,6 +4248,7 @@ class TORApplicationModal(discord.ui.Modal):
         embed.add_field(name="Status", value="Accepted", inline=False)
         original_nickname = interaction.user.nick
         applied_nickname = _tor_prefixed_nickname(interaction.user)
+        await interaction.response.defer(ephemeral=True)
 
         async with _tor_lock:
             if any(
@@ -4203,7 +4256,7 @@ class TORApplicationModal(discord.ui.Modal):
                 and request.get("status") == "active"
                 for request in tor_requests.values()
             ):
-                await interaction.response.send_message("❌ You already have an active TOR.", ephemeral=True)
+                await interaction.followup.send("❌ You already have an active TOR.", ephemeral=True)
                 return
             try:
                 applied_tags = _tor_pick_tags(forum, duration_category)
@@ -4214,7 +4267,7 @@ class TORApplicationModal(discord.ui.Modal):
                     applied_tags=applied_tags,
                 )
             except (discord.HTTPException, ValueError) as error:
-                await interaction.response.send_message(f"❌ Could not create the TOR forum post: {error}", ephemeral=True)
+                await interaction.followup.send(f"❌ Could not create the TOR forum post: {error}", ephemeral=True)
                 return
 
             thread = getattr(result, "thread", result)
@@ -4252,7 +4305,7 @@ class TORApplicationModal(discord.ui.Modal):
         reply = f"✅ Your TOR was accepted and posted in {thread.mention}."
         if nickname_error:
             reply += f" The forum post was created, but your nickname could not be updated: {nickname_error}"
-        await interaction.response.send_message(reply, ephemeral=True)
+        await interaction.followup.send(reply, ephemeral=True)
 
 
 @bot.tree.command(name="applytor", description="Apply for Time of Request (Staff)")
@@ -4909,10 +4962,9 @@ class DatabaseManager:
                 flight_data['flight_level'][:10],
                 int(datetime.now(timezone.utc).timestamp())
             ))
-            self._cache.invalidate(f'flights_{user_id}')
-            self._cache.invalidate(f'count_{user_id}')
-            self._cache.invalidate('leaderboard')
-            self._cache.invalidate('total_count')
+            for key in list(self._cache.cache):
+                if key == 'total_count' or key.startswith(('flights_', 'count_', 'leaderboard_')):
+                    self._cache.invalidate(key)
         await asyncio.to_thread(sync_add)
 
     async def get_user_flights(self, user_id: str, limit: int = 10) -> List[Dict]:
@@ -5068,7 +5120,7 @@ async def flight_log(
             "flight_level": flight_level
         }
 
-        await bot.db.add_flight(str(interaction.user.id), username, flight_data)
+        await bot.db.add_flight(str(interaction.user.id), interaction.user.name, flight_data)
         log_message = (
             f"Username: {username}\n"
             f"Callsign: {callsign.upper()}\n"
@@ -5418,10 +5470,10 @@ _BETA_PURPOSE_TO_TYPE = {
 
 
 def _is_training_dept(interaction: discord.Interaction) -> bool:
-    """Training department only (admins included)."""
+    """Training department only."""
     if _has_unrestricted_command_role(interaction.user):
         return True
-    if _is_trainer(interaction):
+    if any(r.id == IDLE_ROLE_ID for r in interaction.user.roles):
         return True
     dep = config.get("training_department_role")
     if dep:
@@ -5601,6 +5653,7 @@ class BetaLogModal(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+        await interaction.response.defer(ephemeral=True)
 
         async with _beta_logs_lock:
             new_id = int(training_log_beta.get("counter", 0)) + 1
@@ -5630,7 +5683,7 @@ class BetaLogModal(discord.ui.Modal):
                 if training_log_beta.get("counter") == new_id:
                     training_log_beta["counter"] = new_id - 1
                     await save_json(TRAINING_LOG_BETA_FILE, training_log_beta)
-            await interaction.response.send_message(f"❌ Could not create the forum post: {e}", ephemeral=True)
+            await interaction.followup.send(f"❌ Could not create the forum post: {e}", ephemeral=True)
             return
 
         rec["thread_id"] = str(thread.id)
@@ -5659,7 +5712,7 @@ class BetaLogModal(discord.ui.Modal):
             await asyncio.to_thread(_save_json_sync, TRAINING_LOGS_FILE, training_logs_data)
 
         url = f"https://discord.com/channels/{interaction.guild.id}/{thread.id}" if interaction.guild else ""
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Logged as **Training Log #{new_id}**." + (f" [Open post]({url})" if url else ""),
             ephemeral=True,
         )
@@ -5766,6 +5819,8 @@ class BetaEditLogModal(discord.ui.Modal):
             )
             return
 
+        await interaction.response.defer(ephemeral=True)
+
         rec["topics"] = picked
         rec["notes"] = (self.notes.value or "").strip() or None
         rec["edited_at"] = datetime.now(timezone.utc).isoformat()
@@ -5800,7 +5855,7 @@ class BetaEditLogModal(discord.ui.Modal):
             if int(other.get("id", 0)) > int(rec["id"]):
                 await _beta_update_embed_for(other, interaction.guild)
 
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Updated **Training Log #{rec['id']}**." + ("" if edited else " Data saved, but the forum post could not be edited."),
             ephemeral=True,
         )

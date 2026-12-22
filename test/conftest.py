@@ -75,6 +75,7 @@ def fresh_state():
     main._ticket_activity.clear()
     main._archive_pending.clear()
     main._welcome_bg_cache.clear()
+    main._marketplace_panels.clear()
     main.invalidate_rank_cache()
 
     yield
