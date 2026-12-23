@@ -400,7 +400,7 @@ async def test_cleanup_task_prunes_old_presses():
     assert 2 not in main.force_close_presses
 
 
-async def test_flush_task_calls_both_flushes(monkeypatch):
+async def test_flush_task_calls_all_flushes(monkeypatch):
     calls = []
 
     async def fake_logs():
@@ -409,11 +409,19 @@ async def test_flush_task_calls_both_flushes(monkeypatch):
     async def fake_levels():
         calls.append("levels")
 
+    async def fake_tickets():
+        calls.append("tickets")
+
+    async def fake_swear():
+        calls.append("swear")
+
     monkeypatch.setattr(main, "flush_message_logs", fake_logs)
     monkeypatch.setattr(main, "flush_levels", fake_levels)
+    monkeypatch.setattr(main, "flush_tickets", fake_tickets)
+    monkeypatch.setattr(main, "flush_swear_data", fake_swear)
 
     await main._flush_task()
-    assert calls == ["logs", "levels"]
+    assert calls == ["logs", "levels", "tickets", "swear"]
 
 
 async def test_loops_skip_after_shutdown(monkeypatch):

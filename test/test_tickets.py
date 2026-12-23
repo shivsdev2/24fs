@@ -150,6 +150,21 @@ async def test_on_message_respects_cooldown(hooked):
     assert main.levels_data["42"]["xp"] == 0
 
 
+async def test_cooldown_processes_commands_after_releasing_levels_lock(monkeypatch, hooked):
+    channel, message = _channel_with_message(author_id=42)
+    main.levels_data["42"] = {"xp": 0, "level": 0, "last_message": 9e15}
+    lock_states = []
+
+    async def process_commands(_message):
+        lock_states.append(main._levels_lock.locked())
+
+    monkeypatch.setattr(main.bot, "process_commands", process_commands)
+
+    await main.on_message(message)
+
+    assert lock_states == [False]
+
+
 async def test_on_message_skips_blacklisted_role(hooked):
     channel, message = _channel_with_message(author_id=42)
     message.author.roles = [types.SimpleNamespace(id=777, name="muted")]
@@ -158,6 +173,40 @@ async def test_on_message_skips_blacklisted_role(hooked):
     await main.on_message(message)
 
     assert main.levels_data.get("42") is None
+
+
+async def test_instructor_messages_batch_ticket_json_writes(monkeypatch, hooked):
+    channel, message = _channel_with_message(author_id=42)
+    _open_ticket("training")
+    role = FakeRole(700)
+    message.author.roles = [role]
+    main.config["training_department_role"] = role.id
+    saves = []
+
+    async def fake_save(path, data):
+        saves.append(path)
+
+    monkeypatch.setattr(main, "save_json", fake_save)
+
+    await main.on_message(message)
+
+    assert main._tickets_dirty is True
+    assert main.tickets_data["501"]["last_instructor_ping"] is not None
+    assert main.TICKETS_FILE not in saves
+
+    await main.flush_tickets()
+    await main.flush_tickets()
+
+    assert saves.count(main.TICKETS_FILE) == 1
+    assert main._tickets_dirty is False
+
+
+async def test_mark_tickets_dirty_sets_pending_flush():
+    main._tickets_dirty = False
+
+    main._mark_tickets_dirty()
+
+    assert main._tickets_dirty is True
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +226,27 @@ async def test_profanity_deletes_message_and_stops(hooked, monkeypatch):
     assert channel.sent, "no warning was sent"
     assert hooked == [], "commands should not run for a deleted message"
     assert main.swear_data["42"]["total_count"] == 1
+
+
+async def test_profanity_log_writes_are_batched(monkeypatch):
+    writes = []
+
+    async def fake_save(path, data):
+        writes.append((path, data))
+
+    monkeypatch.setattr(main, "save_json", fake_save)
+    await main.log_swear_event(42, "user", 501, "chat", "badword")
+
+    assert main._swear_dirty is True
+    assert writes == []
+
+    await main.flush_swear_data()
+    await main.flush_swear_data()
+
+    assert len(writes) == 1
+    assert writes[0][0] == main.SWEAR_USERS_FILE
+    assert writes[0][1]["42"]["total_count"] == 1
+    assert main._swear_dirty is False
 
 
 # ---------------------------------------------------------------------------

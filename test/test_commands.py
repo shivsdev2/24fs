@@ -78,18 +78,56 @@ async def test_get_user_name_caches_fetch(monkeypatch):
         return types.SimpleNamespace(name="alice")
 
     monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: None)
 
     assert await main._get_user_name("100") == "alice"
     assert await main._get_user_name("100") == "alice"
     assert calls == [100]
 
 
+async def test_get_user_name_prefers_fresh_discord_cache(monkeypatch):
+    main._user_name_cache[100] = ("old-name", 10**20)
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: types.SimpleNamespace(name="new-name"))
+
+    assert await main._get_user_name("100") == "new-name"
+    assert main._user_name_cache[100][0] == "new-name"
+
+
+def test_invalidate_user_name_cache():
+    main._user_name_cache[100] = ("alice", 1.0)
+    main._invalidate_user_name_cache(100)
+    assert 100 not in main._user_name_cache
+
+
 async def test_get_user_name_returns_none_when_fetch_fails(monkeypatch):
     async def fake_fetch(uid):
         raise RuntimeError("unknown user")
 
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: None)
     monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
     assert await main._get_user_name("404") is None
+
+
+async def test_get_user_name_does_not_return_expired_stale_value(monkeypatch):
+    async def fake_fetch(uid):
+        raise RuntimeError("Discord unavailable")
+
+    monkeypatch.setattr(main.bot, "get_user", lambda uid: None)
+    monkeypatch.setattr(main.bot, "fetch_user", fake_fetch)
+    main._user_name_cache[404] = ("old-name", 0.0)
+
+    assert await main._get_user_name("404") is None
+    assert 404 not in main._user_name_cache
+
+
+async def test_user_update_invalidates_cached_name():
+    before = types.SimpleNamespace(id=100, name="old")
+    after = types.SimpleNamespace(id=100, name="new")
+    main._user_name_cache[100] = ("old", 123.0)
+
+    await main.on_user_update(before, after)
+
+    assert 100 not in main._user_name_cache
 
 
 async def test_setlevel_sets_total_xp():

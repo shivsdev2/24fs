@@ -291,22 +291,32 @@ async def _get_user_name(user_id: str) -> str | None:
     """Resolve a Discord user name, reusing it from RAM for 5 minutes."""
     key = int(user_id)
     now = datetime.now(timezone.utc).timestamp()
+    user = bot.get_user(key)
+    if user is not None:
+        if key not in _user_name_cache and len(_user_name_cache) >= USER_NAME_CACHE_MAX:
+            oldest = min(_user_name_cache, key=lambda cached_id: _user_name_cache[cached_id][1])
+            _user_name_cache.pop(oldest, None)
+        _user_name_cache[key] = (user.name, now)
+        return user.name
     cached = _user_name_cache.get(key)
     if cached and now - cached[1] < USER_NAME_CACHE_TTL:
         return cached[0]
-    user = bot.get_user(key)
+    _user_name_cache.pop(key, None)
+    try:
+        user = await bot.fetch_user(key)
+    except Exception:
+        return None
     if user is None:
-        try:
-            user = await bot.fetch_user(key)
-        except Exception:
-            return cached[0] if cached else None
-    if user is None:
-        return cached[0] if cached else None
+        return None
     if len(_user_name_cache) >= USER_NAME_CACHE_MAX:
         oldest = min(_user_name_cache, key=lambda k: _user_name_cache[k][1])
         _user_name_cache.pop(oldest, None)
     _user_name_cache[key] = (user.name, now)
     return user.name
+
+
+def _invalidate_user_name_cache(user_id: int) -> None:
+    _user_name_cache.pop(user_id, None)
 
 
 async def _get_or_fetch_user(user_id: int):
@@ -469,6 +479,7 @@ BLOCKED_PHRASES = []
 SWEAR_USERS_FILE = f"{DATA_DIR}/swear_users.json"
 _swear_lock = asyncio.Lock()
 swear_data = _load_json_sync(SWEAR_USERS_FILE, {})
+_swear_dirty = False
 
 # ============================================================================
 # USER TICKET TRACKING (Hardened bot)
@@ -524,6 +535,7 @@ async def record_ticket_closure(channel_id: int, status: str) -> None:
 # ============================================================================
 
 _levels_dirty = False
+_tickets_dirty = False
 
 
 def _mark_levels_dirty() -> None:
@@ -542,7 +554,29 @@ async def flush_levels() -> None:
         await save_json(LEVELS_FILE, snapshot)
 
 
+def _mark_tickets_dirty() -> None:
+    global _tickets_dirty
+    _tickets_dirty = True
+
+
+async def flush_tickets() -> None:
+    global _tickets_dirty
+    if not _tickets_dirty or _shutdown_flag:
+        return
+    async with _tickets_lock:
+        if not _tickets_dirty:
+            return
+        snapshot = {channel_id: dict(ticket) for channel_id, ticket in tickets_data.items()}
+        _tickets_dirty = False
+    try:
+        await save_json(TICKETS_FILE, snapshot)
+    except Exception:
+        _tickets_dirty = True
+        raise
+
+
 async def log_swear_event(user_id: int, username: str, channel_id: int, channel_name: str, word: str) -> None:
+    global _swear_dirty
     async with _swear_lock:
         uid = str(user_id)
         now = datetime.now(timezone.utc).isoformat()
@@ -563,7 +597,26 @@ async def log_swear_event(user_id: int, username: str, channel_id: int, channel_
         })
         if len(swear_data[uid]["events"]) > 1000:
             swear_data[uid]["events"] = swear_data[uid]["events"][-1000:]
-        await asyncio.to_thread(_save_json_sync, SWEAR_USERS_FILE, swear_data)
+        _swear_dirty = True
+
+
+async def flush_swear_data() -> None:
+    global _swear_dirty
+    if not _swear_dirty or _shutdown_flag:
+        return
+    async with _swear_lock:
+        if not _swear_dirty:
+            return
+        snapshot = {
+            uid: {**entry, "events": list(entry["events"])}
+            for uid, entry in swear_data.items()
+        }
+        _swear_dirty = False
+    try:
+        await save_json(SWEAR_USERS_FILE, snapshot)
+    except Exception:
+        _swear_dirty = True
+        raise
 
 
 def calculate_xp_for_level(level: int) -> int:
@@ -801,6 +854,8 @@ async def _flush_task():
     try:
         await flush_message_logs()
         await flush_levels()
+        await flush_tickets()
+        await flush_swear_data()
         await flush_archive_logs()
     except Exception as e:
         print(f"⚠️ Flush task error: {e}")
@@ -2219,6 +2274,7 @@ async def on_ready():
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    _invalidate_user_name_cache(member.id)
     print(f"🆕 {member.name} joined")
     member_count = len(member.guild.members)
 
@@ -2335,7 +2391,7 @@ async def on_message(message: discord.Message):
                 ticket = tickets_data.get(str(message.channel.id))
                 if ticket and ticket.get("status") == "open" and ticket.get("stage") == "training":
                     ticket["last_instructor_ping"] = datetime.now(timezone.utc).isoformat()
-                    asyncio.create_task(save_json(TICKETS_FILE, tickets_data))
+                    _mark_tickets_dirty()
             if ticket and ticket.get("status") == "open" and ticket.get("stage") == "training":
                 t = training_reminder_tasks.pop(message.channel.id, None)
                 if t: t.cancel()
@@ -2374,31 +2430,31 @@ async def on_message(message: discord.Message):
         await bot.process_commands(message)
         return
 
+    on_cooldown = False
     async with _levels_lock:
         user = get_user_data(message.author.id)
         now = datetime.now(timezone.utc).timestamp() * 1000
         if now - user["last_message"] < config["xp_cooldown_ms"]:
-            await bot.process_commands(message)
-            return
+            on_cooldown = True
+        else:
+            base = random.randint(config["xp_per_message_min"], config["xp_per_message_max"])
+            multiplier = 1
+            for kw, mult in config.get("xp_multiplier_channels", {}).items():
+                if kw.lower() in message.channel.name.lower():
+                    multiplier = mult
+                    break
+            for role in message.author.roles:
+                if role.name in config.get("xp_multiplier_roles", {}):
+                    multiplier *= config["xp_multiplier_roles"][role.name]
 
-        base = random.randint(config["xp_per_message_min"], config["xp_per_message_max"])
-        multiplier = 1
-        for kw, mult in config.get("xp_multiplier_channels", {}).items():
-            if kw.lower() in message.channel.name.lower():
-                multiplier = mult
-                break
-        for role in message.author.roles:
-            if role.name in config.get("xp_multiplier_roles", {}):
-                multiplier *= config["xp_multiplier_roles"][role.name]
+            old_level = user["level"]
+            user["xp"] += int(base * multiplier)
+            user["last_message"] = now
+            user["level"] = get_level_from_xp(user["xp"])
+            invalidate_rank_cache()
+            _mark_levels_dirty()
 
-        old_level = user["level"]
-        user["xp"] += int(base * multiplier)
-        user["last_message"] = now
-        user["level"] = get_level_from_xp(user["xp"])
-        invalidate_rank_cache()
-        _mark_levels_dirty()
-
-    if user["level"] > old_level:
+    if not on_cooldown and user["level"] > old_level:
         await handle_level_up(message.author, message.guild, old_level, user["level"])
 
     await bot.process_commands(message)
@@ -2406,6 +2462,8 @@ async def on_message(message: discord.Message):
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.name != after.name:
+        _invalidate_user_name_cache(after.id)
     if not before.premium_since and after.premium_since:
         br_id = config.get("boost_role")
         if br_id:
@@ -2418,6 +2476,12 @@ async def on_member_update(before: discord.Member, after: discord.Member):
             bc = after.guild.get_channel(bc_id)
             if bc:
                 await bc.send(f"🎉 {after.mention} has boosted the server! Thank you! 💜")
+
+
+@bot.event
+async def on_user_update(before: discord.User, after: discord.User):
+    if before.name != after.name:
+        _invalidate_user_name_cache(after.id)
 
 
 @bot.event
