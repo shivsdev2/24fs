@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import asyncio
+import copy
 import math
 import random
 from datetime import datetime, timedelta, timezone
@@ -182,13 +183,24 @@ def _save_json_sync(path: str, data):
 def load_config() -> dict:
     if not os.path.exists(CONFIG_FILE):
         _save_json_sync(CONFIG_FILE, DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        return copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        backup = f"{CONFIG_FILE}.corrupt-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        try:
+            shutil.copy2(CONFIG_FILE, backup)
+            print(f"⚠️ Could not read {CONFIG_FILE}: {e}. Backup saved to {backup}")
+        except OSError:
+            print(f"⚠️ Could not read {CONFIG_FILE}: {e}")
+        data = copy.deepcopy(DEFAULT_CONFIG)
+        _save_json_sync(CONFIG_FILE, data)
+        return data
     changed = False
     for key, value in DEFAULT_CONFIG.items():
         if key not in data:
-            data[key] = value
+            data[key] = copy.deepcopy(value)
             changed = True
 
     # Level reward keys must be strings: handle_level_up() looks up str(level).
@@ -218,6 +230,10 @@ tor_requests = _load_json_sync(TOR_REQUESTS_FILE, {})
 async def save_json(path: str, data) -> None:
     if _shutdown_flag:
         return
+    if isinstance(data, dict):
+        data = dict(data)
+    elif isinstance(data, list):
+        data = list(data)
     await asyncio.to_thread(_save_json_sync, path, data)
 
 
@@ -963,6 +979,8 @@ def _is_moderator(interaction: discord.Interaction) -> bool:
 
 
 def _member_is_moderator(member: discord.Member) -> bool:
+    if _has_unrestricted_command_role(member):
+        return True
     if member.guild_permissions.administrator:
         return True
     mid = config.get("mod_role")
@@ -1463,6 +1481,12 @@ class TicketControls(discord.ui.View):
 
     @discord.ui.button(label="Add User", style=discord.ButtonStyle.primary, emoji="➕", custom_id="add_user_button")
     async def add_user(self, interaction: discord.Interaction, _button):
+        is_admin  = _has_unrestricted_command_role(interaction.user) or interaction.user.guild_permissions.administrator
+        sid       = config.get("ticket_staff_role")
+        has_staff = bool(sid and any(r.id == int(sid) for r in interaction.user.roles))
+        if not is_admin and not has_staff:
+            await interaction.response.send_message("❌ Only staff members can add users to tickets.", ephemeral=True)
+            return
         await interaction.response.send_modal(AddUserModal(interaction.channel))
 
 
@@ -1564,12 +1588,17 @@ class AddUserModal(discord.ui.Modal, title="Add User to Ticket"):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            uid  = int(self.user_id.value.strip("<@!>"))
+            uid = int(self.user_id.value.strip("<@!>"))
+        except ValueError:
+            await interaction.response.send_message("Invalid user.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
             user = await interaction.guild.fetch_member(uid)
             await self.channel.set_permissions(user, read_messages=True, send_messages=True)
-            await interaction.response.send_message(f"Added {user.mention} to the ticket.", ephemeral=True)
+            await interaction.followup.send(f"Added {user.mention} to the ticket.", ephemeral=True)
         except Exception:
-            await interaction.response.send_message("Invalid user.", ephemeral=True)
+            await interaction.followup.send("Invalid user.", ephemeral=True)
 
 
 async def create_ticket(interaction: discord.Interaction, purpose: str, additional_info: str = None) -> None:
@@ -1979,6 +2008,9 @@ async def restore_idle_timers():
         if not ticket or ticket.get("status") != "open":
             async with _idle_state_lock:
                 idle_state.pop(ch_id_str, None)
+            continue
+
+        if ch_id in idle_tickets:
             continue
 
         elapsed = now - data["marked_at"]
@@ -2864,7 +2896,7 @@ async def log_shop_admin_action(interaction: discord.Interaction, action: str, d
     embed = discord.Embed(title="Marketplace Admin Action", color=discord.Color.red(), timestamp=datetime.now(timezone.utc))
     embed.add_field(name="Admin", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=False)
     embed.add_field(name="Action", value=action, inline=False)
-    embed.add_field(name="Details", value=details, inline=False)
+    embed.add_field(name="Details", value=details[:1024], inline=False)
     embed.set_footer(text="Logged for analytics and record-keeping.")
     try:
         await ch.send(embed=embed)
@@ -3019,8 +3051,8 @@ class MarketplaceView(discord.ui.View):
             lines = ["No items available at this time."]
             
         embed = discord.Embed(
-            title=airline.get("display_name", airline_id),
-            description="\n\n".join(lines),
+            title=str(airline.get("display_name", airline_id))[:256],
+            description="\n\n".join(lines)[:4096],
             color=0xFACC15,
         )
         embed.set_footer(text="All purchases are final. Select an item below to proceed.")
@@ -3041,7 +3073,7 @@ class AirlineShopView(discord.ui.View):
             items = airline.get("items", {})
             options = [
                 discord.SelectOption(
-                    label=item["name"],
+                    label=item["name"][:100],
                     value=item_id,
                     description=f"{format_price(item['price'])} xp",
                 )
@@ -3119,8 +3151,8 @@ class AirlineItemView(discord.ui.View):
             lines = ["No items available."]
             
         embed = discord.Embed(
-            title=airline.get("display_name", self.airline_id),
-            description="\n\n".join(lines),
+            title=str(airline.get("display_name", self.airline_id))[:256],
+            description="\n\n".join(lines)[:4096],
             color=0xFACC15,
         )
         embed.set_footer(text="All purchases are final. Select an item below to proceed.")
@@ -3132,24 +3164,28 @@ class AirlineItemView(discord.ui.View):
 
 class AddAirlineModal(discord.ui.Modal, title="Add Airline"):
     aid = TextInput(label="Airline ID (e.g., emirates)", placeholder="Lowercase, no spaces", required=True)
-    dname = TextInput(label="Display Name (e.g., Emirates)", required=True)
+    dname = TextInput(label="Display Name (e.g., Emirates)", required=True, max_length=100)
     desc = TextInput(label="Description", required=True)
 
     async def on_submit(self, interaction: discord.Interaction):
         aid = self.aid.value.lower().strip().replace(" ", "_")
+        if not aid:
+            await interaction.response.send_message("Airline ID cannot be empty.", ephemeral=True)
+            return
         if aid in shop_items_data:
             await interaction.response.send_message("Airline ID already exists.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         shop_items_data[aid] = {"display_name": self.dname.value, "description": self.desc.value, "items": {}}
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Add Airline", f"Added airline `{self.dname.value}` (`{aid}`)")
-        await interaction.response.send_message(f"Airline `{self.dname.value}` added.", ephemeral=True)
+        await interaction.followup.send(f"Airline `{self.dname.value}` added.", ephemeral=True)
 
 
 class EditAirlineModal(discord.ui.Modal, title="Edit Airline"):
     aid = TextInput(label="Airline ID", required=True)
-    dname = TextInput(label="New Display Name (leave blank to keep)", required=False)
+    dname = TextInput(label="New Display Name (leave blank to keep)", required=False, max_length=100)
     desc = TextInput(label="New Description (leave blank to keep)", required=False)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3157,7 +3193,7 @@ class EditAirlineModal(discord.ui.Modal, title="Edit Airline"):
         if aid not in shop_items_data:
             await interaction.response.send_message("Airline not found.", ephemeral=True)
             return
-        
+        await interaction.response.defer(ephemeral=True)
         airline = shop_items_data[aid]
         if self.dname.value.strip():
             airline["display_name"] = self.dname.value.strip()
@@ -3167,7 +3203,7 @@ class EditAirlineModal(discord.ui.Modal, title="Edit Airline"):
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Edit Airline", f"Edited airline `{aid}`. Display Name: `{airline['display_name']}`, Description: `{airline['description']}`")
-        await interaction.response.send_message(f"Airline `{aid}` updated.", ephemeral=True)
+        await interaction.followup.send(f"Airline `{aid}` updated.", ephemeral=True)
 
 
 class RemoveAirlineModal(discord.ui.Modal, title="Remove Airline"):
@@ -3178,19 +3214,19 @@ class RemoveAirlineModal(discord.ui.Modal, title="Remove Airline"):
         if aid not in shop_items_data:
             await interaction.response.send_message("Airline not found.", ephemeral=True)
             return
-        
+        await interaction.response.defer(ephemeral=True)
         dname = shop_items_data[aid].get("display_name", aid)
         del shop_items_data[aid]
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await MarketplaceView.refresh_panels()
         await log_shop_admin_action(interaction, "Remove Airline", f"Removed entire airline `{dname}` (`{aid}`)")
-        await interaction.response.send_message(f"Airline `{dname}` removed.", ephemeral=True)
+        await interaction.followup.send(f"Airline `{dname}` removed.", ephemeral=True)
 
 
 class AddItemModal(discord.ui.Modal, title="Add Item to Airline"):
     aid = TextInput(label="Airline ID", placeholder="e.g., ryanair", required=True)
     iid = TextInput(label="Item ID", placeholder="e.g., first_class", required=True)
-    name = TextInput(label="Item Name", required=True)
+    name = TextInput(label="Item Name", required=True, max_length=100)
     price = TextInput(label="Price (XP)", placeholder="e.g., 5000", required=True)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3199,23 +3235,26 @@ class AddItemModal(discord.ui.Modal, title="Add Item to Airline"):
         if aid not in shop_items_data:
             await interaction.response.send_message("Airline ID not found.", ephemeral=True)
             return
+        if not iid:
+            await interaction.response.send_message("Item ID cannot be empty.", ephemeral=True)
+            return
         try:
             price = int(self.price.value)
             if price < 0: raise ValueError
         except ValueError:
             await interaction.response.send_message("Price must be a non-negative integer.", ephemeral=True)
             return
-        
+        await interaction.response.defer(ephemeral=True)
         shop_items_data[aid]["items"][iid] = {"name": self.name.value, "price": price}
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await log_shop_admin_action(interaction, "Add Item", f"Added item `{self.name.value}` to `{aid}` for {price} XP")
-        await interaction.response.send_message(f"Item `{self.name.value}` added to `{aid}`.", ephemeral=True)
+        await interaction.followup.send(f"Item `{self.name.value}` added to `{aid}`.", ephemeral=True)
 
 
 class EditItemModal(discord.ui.Modal, title="Edit Item"):
     aid = TextInput(label="Airline ID", required=True)
     iid = TextInput(label="Item ID", required=True)
-    name = TextInput(label="New Item Name (leave blank to keep current)", required=False)
+    name = TextInput(label="New Item Name (leave blank to keep current)", required=False, max_length=100)
     price = TextInput(label="New Price (leave blank to keep current)", required=False)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3227,21 +3266,22 @@ class EditItemModal(discord.ui.Modal, title="Edit Item"):
         
         item = shop_items_data[aid]["items"][iid]
         old_name, old_price = item["name"], item["price"]
-        
-        if self.name.value.strip():
-            item["name"] = self.name.value.strip()
+        new_name = self.name.value.strip() or old_name
+        new_price = old_price
         if self.price.value.strip():
             try:
                 p = int(self.price.value)
                 if p < 0: raise ValueError
-                item["price"] = p
+                new_price = p
             except ValueError:
                 await interaction.response.send_message("Invalid price. Must be a non-negative integer.", ephemeral=True)
                 return
-                
+        await interaction.response.defer(ephemeral=True)
+        item["name"] = new_name
+        item["price"] = new_price
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await log_shop_admin_action(interaction, "Edit Item", f"Edited item `{iid}` in `{aid}`. Name: `{old_name}` -> `{item['name']}`, Price: `{old_price}` -> `{item['price']}`")
-        await interaction.response.send_message(f"Item `{iid}` in `{aid}` updated.", ephemeral=True)
+        await interaction.followup.send(f"Item `{iid}` in `{aid}` updated.", ephemeral=True)
 
 
 class RemoveItemModal(discord.ui.Modal, title="Remove Item"):
@@ -3254,12 +3294,12 @@ class RemoveItemModal(discord.ui.Modal, title="Remove Item"):
         if aid not in shop_items_data or iid not in shop_items_data[aid]["items"]:
             await interaction.response.send_message("Airline or item not found.", ephemeral=True)
             return
-        
+        await interaction.response.defer(ephemeral=True)
         item_name = shop_items_data[aid]["items"][iid]["name"]
         del shop_items_data[aid]["items"][iid]
         await save_json(SHOP_ITEMS_FILE, shop_items_data)
         await log_shop_admin_action(interaction, "Remove Item", f"Removed item `{item_name}` (`{iid}`) from `{aid}`")
-        await interaction.response.send_message(f"Item `{iid}` removed from `{aid}`.", ephemeral=True)
+        await interaction.followup.send(f"Item `{iid}` removed from `{aid}`.", ephemeral=True)
 
 
 class AdminPanelView(discord.ui.View):
@@ -3430,7 +3470,7 @@ class ProfileView(discord.ui.View):
                 items_text += f"**Airline:** {airline_name}\n"
                 items_text += f"**Item:** {p['item_name']} ({format_price(p['price'])} xp)\n"
                 items_text += f"*ID: `{p.get('transaction_id', 'N/A')}`*\n\n"
-            embed.add_field(name="Items Bought", value=items_text.strip(), inline=False)
+            embed.add_field(name="Items Bought", value=items_text.strip()[:1024], inline=False)
         else:
             embed.add_field(name="Items Bought", value="None", inline=False)
 
@@ -3757,7 +3797,7 @@ async def send_mod_log(guild: discord.Guild, action: str, moderator: discord.Mem
                           timestamp=datetime.now(timezone.utc))
     embed.add_field(name="User",      value=f"{target.mention} ({target.id})", inline=True)
     embed.add_field(name="Moderator", value=moderator.mention, inline=True)
-    embed.add_field(name="Reason",    value=reason or "No reason", inline=False)
+    embed.add_field(name="Reason",    value=(reason or "No reason")[:1024], inline=False)
     await lc.send(embed=embed)
 
 
@@ -3842,7 +3882,7 @@ async def warnings_cmd(interaction: discord.Interaction, member: discord.Member)
     embed = discord.Embed(title=f"Warnings for {member.name}", description=f"Total: {len(ws)}", color=discord.Color.orange())
     for i, w in enumerate(ws[-5:], 1):
         ts = datetime.fromisoformat(w["timestamp"]).strftime("%Y-%m-%d %H:%M")
-        embed.add_field(name=f"#{i}", value=f"By: {w['moderator_name']}\nReason: {w['reason']}\nDate: {ts}", inline=False)
+        embed.add_field(name=f"#{i}", value=f"By: {w['moderator_name']}\nReason: {w['reason']}\nDate: {ts}"[:1024], inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -4486,7 +4526,7 @@ async def tor_end_check():
             if thread is None:
                 thread = await bot.fetch_channel(int(thread_id))
             await _finish_tor_request(guild, thread, int(thread_id), None, "scheduled")
-        except discord.HTTPException as error:
+        except Exception as error:
             print(f"⚠️ Failed to finish TOR in forum post {thread_id}: {error}")
 
 
@@ -6151,7 +6191,7 @@ def _trainer_detail_embed(entry: dict, guild: discord.Guild) -> discord.Embed:
             f"• {_fmt_ts(log.get('timestamp'))} — {log.get('session_duration', 0)} min in {where}\n"
             f"  {summary}"
         )
-    embed.add_field(name="Recent sessions", value="\n".join(lines) if lines else "None", inline=False)
+    embed.add_field(name="Recent sessions", value=("\n".join(lines) if lines else "None")[:1024], inline=False)
     return embed
 
 
