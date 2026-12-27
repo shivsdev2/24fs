@@ -68,6 +68,7 @@ def fresh_state():
     main.idle_tickets.clear()
     main.force_close_presses.clear()
     main.training_reminder_tasks.clear()
+    main.training_welcome_tasks.clear()
     main._shutdown_flag = False
     main._message_logs_dirty = False
     main._levels_dirty = False

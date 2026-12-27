@@ -394,6 +394,35 @@ async def test_markidle_uses_requested_duration_or_default(monkeypatch, requeste
     main.idle_tickets[501]["task"].cancel()
 
 
+async def test_send_training_welcome_pings_trainee_after_delay(monkeypatch):
+    monkeypatch.setattr(main.asyncio, "sleep", _instant_sleep)
+    channel = FakeChannel(501, "training-5")
+    main.tickets_data["501"] = {"user_id": 42, "status": "open"}
+
+    await main._send_training_welcome(channel, 42)
+
+    assert len(channel.sent) == 1
+    content = channel.sent[0]["content"]
+    assert content.startswith(main.TRAINING_WELCOME_MESSAGE)
+    assert content.endswith("<@42>")
+    assert "embed" not in channel.sent[0]
+    assert "501" not in main.training_welcome_tasks
+
+
+async def test_send_training_welcome_skips_closed_ticket(monkeypatch):
+    monkeypatch.setattr(main.asyncio, "sleep", _instant_sleep)
+    channel = FakeChannel(501, "training-5")
+    main.tickets_data["501"] = {"user_id": 42, "status": "closed"}
+
+    await main._send_training_welcome(channel, 42)
+
+    assert channel.sent == []
+
+
+async def _instant_sleep(*args, **kwargs):
+    return None
+
+
 async def test_on_message_ignores_direct_messages(monkeypatch):
     from fakes import FakeMessage
 

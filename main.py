@@ -742,6 +742,16 @@ force_close_presses: dict[int, list[tuple[int, float]]] = {}
 _FORCE_CLOSE_CHANNEL_CAP = 50
 
 training_reminder_tasks: dict[int, asyncio.Task] = {}
+training_welcome_tasks: dict[int, asyncio.Task] = {}
+
+TRAINING_WELCOME_MESSAGE = (
+    "🎓 Hello! Welcome to the training program.\n\n"
+    "To help the team arrange your training, please answer the following questions:\n"
+    "1. What times and dates work best for you?\n"
+    "2. What else would you like to learn, if you did not include everything in your initial ticket?\n"
+    "3. What Phraseology standard do you use (CAA, FAA, ICAO)?\n\n"
+    "Thank you, and we look forward to getting you started!\n"
+)
 
 IDLE_ROLE_ID = 1451656810451828844
 idle_tickets: dict[int, dict] = {}
@@ -771,6 +781,8 @@ async def shutdown_handler():
     global _shutdown_flag
     print("\n🛑 Shutting down gracefully...")
     for task in list(training_reminder_tasks.values()):
+        task.cancel()
+    for task in list(training_welcome_tasks.values()):
         task.cancel()
     for idle_data in list(idle_tickets.values()):
         task = idle_data.get("task")
@@ -1143,6 +1155,26 @@ async def idle_auto_close(
 # ============================================================================
 # TRAINING REMINDER (Hardened bot)
 # ============================================================================
+
+async def _send_training_welcome(channel: discord.TextChannel, trainee_id: int) -> None:
+    try:
+        await asyncio.sleep(90)
+    except asyncio.CancelledError:
+        return
+
+    async with _tickets_lock:
+        ticket = tickets_data.get(str(channel.id))
+    if not ticket or ticket.get("status") != "open":
+        training_welcome_tasks.pop(channel.id, None)
+        return
+
+    try:
+        await channel.send(f"{TRAINING_WELCOME_MESSAGE}<@{trainee_id}>")
+    except Exception:
+        pass
+    finally:
+        training_welcome_tasks.pop(channel.id, None)
+
 
 async def check_training_response(channel: discord.TextChannel, instructor_roles: list) -> None:
     try:
@@ -1745,6 +1777,10 @@ async def create_application(interaction: discord.Interaction, purpose: str, add
         ping_text = " ".join(r.mention for r in roles_to_ping)
         ping_message = f"{ping_text} - A new training request is waiting in the **waiting room**.\nPlease review it and use `/proceed_training` to move it to the training category."
         await channel.send(ping_message)
+
+    training_welcome_tasks[channel.id] = asyncio.create_task(
+        _send_training_welcome(channel, member.id)
+    )
 
     await interaction.followup.send(f"Training request created in waiting room: {channel.mention}", ephemeral=True)
 
