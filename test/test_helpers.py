@@ -88,6 +88,23 @@ async def test_save_json_is_a_no_op_after_shutdown(tmp_path):
     assert not (tmp_path / "data.json").exists()
 
 
+async def test_spawn_task_keeps_reference_until_done():
+    import asyncio
+
+    started = asyncio.Event()
+
+    async def work():
+        started.set()
+        await asyncio.sleep(0)
+
+    task = main._spawn_task(work())
+    assert task in main._background_tasks
+    await started.wait()
+    await task
+    await asyncio.sleep(0)
+    assert task not in main._background_tasks
+
+
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------

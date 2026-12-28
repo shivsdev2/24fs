@@ -38,6 +38,10 @@ STATEFUL = (
     "swear_data",
     "message_logs",
     "user_tickets_data",
+    "mod_actions_data",
+    "member_history_data",
+    "config_audit_data",
+    "ticket_spam_state",
     "config",
     "bot",
 )
@@ -60,6 +64,13 @@ def fresh_state():
     main.trainer_stats_data.clear()
     main.trainer_logs_count.clear()
     main.swear_data.clear()
+    main.mod_actions_data.clear()
+    main.mod_actions_data.update({"actions": []})
+    main.member_history_data.clear()
+    main.config_audit_data.clear()
+    main.config_audit_data.update({"changes": []})
+    main.ticket_spam_state.clear()
+    main.ticket_spam_state.update({"close_offenders": {}, "blocked_users": {}, "logs": []})
     main.config = copy.deepcopy(main.DEFAULT_CONFIG)
 
     main.training_log_beta.clear()
@@ -76,6 +87,10 @@ def fresh_state():
     main._swear_dirty = False
     main._user_name_cache.clear()
     main._ticket_activity.clear()
+    main._ticket_open_history.clear()
+    main._ticket_close_history.clear()
+    main._invite_uses_cache.clear()
+    main._background_tasks.clear()
     main._archive_pending.clear()
     main._welcome_bg_cache.clear()
     main._marketplace_panels.clear()

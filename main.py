@@ -54,6 +54,27 @@ TOR_REQUESTS_FILE = f"{DATA_DIR}/tor_requests.json"
 LOG_ARCHIVE_DIR   = f"{DATA_DIR}/log_archives"
 os.makedirs(LOG_ARCHIVE_DIR, exist_ok=True)
 
+MOD_ACTIONS_FILE    = f"{DATA_DIR}/mod_actions.json"
+MEMBER_HISTORY_FILE = f"{DATA_DIR}/member_history.json"
+CONFIG_AUDIT_FILE   = f"{DATA_DIR}/config_audit.json"
+TICKET_SPAM_FILE    = f"{DATA_DIR}/ticket_spam.json"
+
+# Ticket spam rules (chosen thresholds)
+TICKET_OPEN_LIMIT     = 3      # max ticket openings per user in the window
+TICKET_OPEN_WINDOW    = 600    # 10 minutes
+TICKET_OPEN_MAX_OPEN  = 2      # max open tickets a user may have at once
+TICKET_CLOSE_LIMIT    = 5      # closes that trigger the close block
+TICKET_CLOSE_WINDOW   = 60     # 1 minute
+TICKET_CLOSE_COOLDOWN = 3600   # 1 hour close block
+TICKET_BLOCK_TIMEOUT  = 28 * 86400  # Discord max timeout: 28 days
+TICKET_SPAM_FLAG_CHANNEL_ID = 1470026792516452456
+TICKET_SPAM_PING_USER_ID    = 1451656810523000853
+MOD_HISTORY_ROLE_ID         = 1451656810451828845
+MOD_ACTIONS_CAP     = 5000
+MEMBER_HISTORY_CAP  = 50
+CONFIG_AUDIT_CAP    = 5000
+TICKET_SPAM_LOG_CAP = 5000
+
 
 # ============================================================================
 # CONFIGURATION (Hardened bot)
@@ -141,6 +162,10 @@ _user_tickets_lock = asyncio.Lock()
 _message_logs_lock = asyncio.Lock()
 _config_lock = asyncio.Lock()
 _idle_state_lock = asyncio.Lock()
+_mod_actions_lock = asyncio.Lock()
+_member_history_lock = asyncio.Lock()
+_config_audit_lock = asyncio.Lock()
+_ticket_spam_lock = asyncio.Lock()
 
 _shutdown_flag = False
 
@@ -237,6 +262,18 @@ async def save_json(path: str, data) -> None:
     await asyncio.to_thread(_save_json_sync, path, data)
 
 
+# Fire-and-forget tasks: keep a strong reference until they finish, otherwise
+# asyncio's weak reference lets the garbage collector drop a running task.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 # ============================================================================
 # RATE LIMIT HANDLER (Hardened bot)
 # ============================================================================
@@ -266,6 +303,16 @@ levels_data   = _load_json_sync(LEVELS_FILE,       {})
 tickets_data  = _load_json_sync(TICKETS_FILE,      {})
 warnings_data = _load_json_sync(WARNINGS_FILE,     {})
 message_logs  = _load_json_sync(MESSAGE_LOG_FILE,  {"messages": []})
+mod_actions_data    = _load_json_sync(MOD_ACTIONS_FILE,    {"actions": []})
+member_history_data = _load_json_sync(MEMBER_HISTORY_FILE, {})
+config_audit_data   = _load_json_sync(CONFIG_AUDIT_FILE,   {"changes": []})
+ticket_spam_state   = _load_json_sync(TICKET_SPAM_FILE, {
+    "close_offenders": {}, "blocked_users": {}, "logs": []
+})
+for _state_key, _default in (("close_offenders", {}), ("blocked_users", {}), ("logs", [])):
+    ticket_spam_state.setdefault(_state_key, _default)
+mod_actions_data.setdefault("actions", [])
+config_audit_data.setdefault("changes", [])
 # Kept in RAM: no disk read per ticket event or profile view.
 user_tickets_data = _load_json_sync(USER_TICKETS_FILE, {})
 
@@ -436,7 +483,7 @@ async def log_message_full(msg: discord.Message) -> None:
             excess = len(message_logs["messages"]) - MAX_LOG_ENTRIES
             old_entries = message_logs["messages"][:excess]
             message_logs["messages"] = message_logs["messages"][excess:]
-            asyncio.create_task(_archive_old_logs(old_entries))
+            _spawn_task(_archive_old_logs(old_entries))
     # Do not write the whole file for every message; a loop flushes it.
     _message_logs_dirty = True
 
@@ -525,6 +572,9 @@ async def record_ticket_creation(
             "purpose": purpose, "category": category,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "open", "closed_at": None,
+            "first_staff_reply_at": None,
+            "closed_by_id": None, "closed_by_name": None,
+            "close_reason": None,
         }
         data[uid]["counts"][purpose] = data[uid]["counts"].get(purpose, 0) + 1
         data[uid]["counts"]["total"] += 1
@@ -533,14 +583,22 @@ async def record_ticket_creation(
         print(f"📊 Ticket recorded for {user_name}: {purpose} (total={data[uid]['counts']['total']})")
 
 
-async def record_ticket_closure(channel_id: int, status: str) -> None:
+async def record_ticket_closure(
+    channel_id: int, status: str,
+    closed_by_id: int | None = None, closed_by_name: str | None = None,
+    reason: str | None = None,
+) -> None:
     tid  = str(channel_id)
     async with _user_tickets_lock:
         data = user_tickets_data
         for uid, udata in data.items():
             if tid in udata["tickets"]:
-                udata["tickets"][tid]["status"]    = status
-                udata["tickets"][tid]["closed_at"] = datetime.now(timezone.utc).isoformat()
+                record = udata["tickets"][tid]
+                record["status"]    = status
+                record["closed_at"] = datetime.now(timezone.utc).isoformat()
+                record["closed_by_id"]   = closed_by_id
+                record["closed_by_name"] = closed_by_name
+                record["close_reason"]   = reason or status
                 await save_json(USER_TICKETS_FILE, data)
                 print(f"📊 Ticket closure recorded: channel={channel_id} status={status}")
                 break
@@ -788,6 +846,8 @@ async def shutdown_handler():
         task = idle_data.get("task")
         if task:
             task.cancel()
+    for task in list(_background_tasks):
+        task.cancel()
     for loop_task in (_cleanup_task, auto_archive_server, periodic_inactive_check,
                       flight_cache_cleanup, _flush_task, tor_end_check):
         try:
@@ -815,6 +875,10 @@ async def shutdown_handler():
         (SHOP_DATA_FILE,         shop_data),
         (SHOP_ITEMS_FILE,        shop_items_data),
         (SWEAR_USERS_FILE,       swear_data),
+        (MOD_ACTIONS_FILE,       mod_actions_data),
+        (MEMBER_HISTORY_FILE,    member_history_data),
+        (CONFIG_AUDIT_FILE,      config_audit_data),
+        (TICKET_SPAM_FILE,       ticket_spam_state),
     )
     try:
         await flush_archive_logs()
@@ -865,6 +929,18 @@ async def _cleanup_task():
         stale = [cid for cid, (ts, _) in _ticket_activity.items() if now - ts > 7 * 86400]
         for cid in stale:
             _ticket_activity.pop(cid, None)
+        expired_names = [
+            uid for uid, (_, ts) in _user_name_cache.items()
+            if now - ts >= USER_NAME_CACHE_TTL
+        ]
+        for uid in expired_names:
+            _user_name_cache.pop(uid, None)
+        stale_open_users = [
+            uid for uid, times in _ticket_open_history.items()
+            if not any(now - ts < TICKET_OPEN_WINDOW for ts in times)
+        ]
+        for uid in stale_open_users:
+            _ticket_open_history.pop(uid, None)
     except Exception as e:
         print(f"⚠️ Cleanup task error: {e}")
 
@@ -999,6 +1075,417 @@ def _member_is_moderator(member: discord.Member) -> bool:
     return bool(mid and any(r.id == int(mid) for r in member.roles))
 
 
+def _member_is_staff(member: discord.Member) -> bool:
+    if _has_unrestricted_command_role(member):
+        return True
+    if getattr(member.guild_permissions, "administrator", False):
+        return True
+    sid = config.get("ticket_staff_role")
+    return bool(sid and any(r.id == int(sid) for r in getattr(member, "roles", [])))
+
+
+def _can_view_mod_history(member) -> bool:
+    return any(r.id == MOD_HISTORY_ROLE_ID for r in getattr(member, "roles", []))
+
+
+# ============================================================================
+# MODERATION RECORDS (kick/ban/unban/timeout)
+# ============================================================================
+
+async def log_mod_action(action, moderator, target, reason="", details=None, guild=None):
+    """Save one moderation action to mod_actions.json."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action": str(action).lower(),
+        "moderator_id": getattr(moderator, "id", None),
+        "moderator_name": str(moderator) if moderator is not None else "Bot",
+        "target_id": getattr(target, "id", None),
+        "target_name": str(target) if target is not None else "Unknown",
+        "reason": reason or "",
+        "details": dict(details or {}),
+        "guild_id": getattr(guild or getattr(target, "guild", None), "id", None),
+    }
+    async with _mod_actions_lock:
+        mod_actions_data["actions"].append(entry)
+        if len(mod_actions_data["actions"]) > MOD_ACTIONS_CAP:
+            mod_actions_data["actions"] = mod_actions_data["actions"][-MOD_ACTIONS_CAP:]
+        await save_json(MOD_ACTIONS_FILE, mod_actions_data)
+
+
+async def log_config_change(actor, command_name: str, changes: list[str], guild=None) -> None:
+    """Save who changed bot config, from which command, and what changed."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "actor_id": getattr(actor, "id", None),
+        "actor_name": str(actor) if actor is not None else "Unknown",
+        "command": command_name,
+        "changes": list(changes or []),
+        "guild_id": getattr(guild, "id", None),
+    }
+    async with _config_audit_lock:
+        config_audit_data["changes"].append(entry)
+        if len(config_audit_data["changes"]) > CONFIG_AUDIT_CAP:
+            config_audit_data["changes"] = config_audit_data["changes"][-CONFIG_AUDIT_CAP:]
+        await save_json(CONFIG_AUDIT_FILE, config_audit_data)
+
+
+# ============================================================================
+# MEMBER HISTORY (joins, leaves, risk flags, role changes)
+# ============================================================================
+
+_invite_uses_cache: dict[str, int] = {}
+
+
+def _join_risk_flags(member) -> list[str]:
+    """Risk flags for a new member: new account, no avatar, suspicious name."""
+    flags = []
+    created = getattr(member, "created_at", None)
+    if created is not None:
+        try:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - created).total_seconds() < 7 * 86400:
+                flags.append("new_account")
+        except Exception:
+            pass
+    if getattr(member, "avatar", None) is None:
+        flags.append("no_avatar")
+    name = (getattr(member, "name", "") or "").lower()
+    words = ("discord", "nitro", "free", "giveaway", "promo", "hype",
+             "admin", "moderator", "staff")
+    if any(word in name for word in words) or re.search(r"\d{4,}", name):
+        flags.append("suspicious_name")
+    return flags
+
+
+async def _fetch_invite_uses(guild) -> dict[str, int]:
+    uses: dict[str, int] = {}
+    if guild is None or not hasattr(guild, "invites"):
+        return uses
+    try:
+        for invite in await guild.invites():
+            if getattr(invite, "code", None):
+                uses[invite.code] = int(getattr(invite, "uses", 0) or 0)
+    except Exception:
+        return {}
+    return uses
+
+
+async def _detect_join_invite(guild, member) -> str | None:
+    """Find which invite code was used, by comparing cached use counts."""
+    current = await _fetch_invite_uses(guild)
+    if not current:
+        return None
+    used = None
+    for code, count in current.items():
+        if count > _invite_uses_cache.get(code, 0):
+            used = code
+            break
+    _invite_uses_cache.update(current)
+    return used
+
+
+def _member_history_entry(member) -> dict:
+    uid = str(member.id)
+    entry = member_history_data.get(uid)
+    if not isinstance(entry, dict):
+        entry = {}
+        member_history_data[uid] = entry
+    entry["user_id"] = member.id
+    entry["name"] = getattr(member, "name", str(member))
+    for key in ("joins", "leaves", "role_changes"):
+        if not isinstance(entry.get(key), list):
+            entry[key] = []
+    return entry
+
+
+async def record_member_join(member, invite_code=None, risk_flags=None) -> None:
+    async with _member_history_lock:
+        entry = _member_history_entry(member)
+        account_age_days = None
+        created = getattr(member, "created_at", None)
+        if created is not None:
+            try:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                account_age_days = round(
+                    (datetime.now(timezone.utc) - created).total_seconds() / 86400, 2
+                )
+            except Exception:
+                pass
+        entry["joins"].append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "invite": invite_code,
+            "account_age_days": account_age_days,
+            "risk_flags": list(risk_flags or []),
+        })
+        entry["joins"] = entry["joins"][-MEMBER_HISTORY_CAP:]
+        await save_json(MEMBER_HISTORY_FILE, member_history_data)
+
+
+async def record_member_leave(member, kicked: bool = False) -> None:
+    async with _member_history_lock:
+        entry = _member_history_entry(member)
+        entry["leaves"].append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "kicked": bool(kicked),
+        })
+        entry["leaves"] = entry["leaves"][-MEMBER_HISTORY_CAP:]
+        await save_json(MEMBER_HISTORY_FILE, member_history_data)
+
+
+async def _was_member_kicked(guild, member) -> bool:
+    if guild is None or not hasattr(guild, "audit_logs"):
+        return False
+    try:
+        async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.kick):
+            target = getattr(entry, "target", None)
+            if getattr(target, "id", None) != member.id:
+                continue
+            created = getattr(entry, "created_at", None)
+            if created is None:
+                return True
+            if (datetime.now(timezone.utc) - created).total_seconds() < 30:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def _find_role_change_actor(guild, member) -> dict | None:
+    if guild is None or not hasattr(guild, "audit_logs"):
+        return None
+    try:
+        async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.member_role_update):
+            target = getattr(entry, "target", None)
+            if getattr(target, "id", None) != member.id:
+                continue
+            user = getattr(entry, "user", None)
+            if user is not None:
+                return {"id": user.id, "name": str(user)}
+            return None
+    except Exception:
+        pass
+    return None
+
+
+async def record_role_changes(member, added: list[str], removed: list[str], actor: dict | None = None) -> None:
+    if not added and not removed:
+        return
+    async with _member_history_lock:
+        entry = _member_history_entry(member)
+        entry["role_changes"].append({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "added": list(added),
+            "removed": list(removed),
+            "actor_id": (actor or {}).get("id"),
+            "actor_name": (actor or {}).get("name"),
+        })
+        entry["role_changes"] = entry["role_changes"][-MEMBER_HISTORY_CAP:]
+        await save_json(MEMBER_HISTORY_FILE, member_history_data)
+
+
+async def _mark_first_staff_reply(message) -> None:
+    """Record when staff first answers in a ticket channel."""
+    if getattr(getattr(message, "author", None), "bot", False):
+        return
+    channel_name = getattr(message.channel, "name", "") or ""
+    if not channel_name.startswith(("ticket-", "training-")):
+        return
+    if not _member_is_staff(message.author):
+        return
+    ts = datetime.now(timezone.utc).isoformat()
+    channel_id = getattr(message.channel, "id", None)
+    async with _tickets_lock:
+        ticket = tickets_data.get(str(channel_id))
+        if ticket and ticket.get("status") == "open" and not ticket.get("first_staff_reply_at"):
+            ticket["first_staff_reply_at"] = ts
+    async with _user_tickets_lock:
+        for udata in user_tickets_data.values():
+            record = udata.get("tickets", {}).get(str(channel_id))
+            if record is not None and not record.get("first_staff_reply_at"):
+                record["first_staff_reply_at"] = ts
+                await save_json(USER_TICKETS_FILE, user_tickets_data)
+                break
+
+
+# ============================================================================
+# TICKET SPAM (opening limit and closing block)
+# ============================================================================
+
+_ticket_open_history: dict[int, list[float]] = {}
+_ticket_close_history: dict[int, list[float]] = {}
+_TICKET_HISTORY_USER_CAP = 5000
+
+
+def check_ticket_open_limit(user_id: int) -> str | None:
+    now = datetime.now(timezone.utc).timestamp()
+    opens = [ts for ts in _ticket_open_history.get(user_id, []) if now - ts < TICKET_OPEN_WINDOW]
+    if opens:
+        _ticket_open_history[user_id] = opens
+    else:
+        _ticket_open_history.pop(user_id, None)
+    if len(opens) >= TICKET_OPEN_LIMIT:
+        return f"❌ You opened too many tickets. Try again in {TICKET_OPEN_WINDOW // 60} minutes."
+    active = sum(
+        1 for td in tickets_data.values()
+        if td.get("user_id") == user_id and td.get("status") == "open"
+    )
+    if active >= TICKET_OPEN_MAX_OPEN:
+        return "❌ You already have open tickets. Wait for them to close first."
+    return None
+
+
+def record_ticket_open(user_id: int) -> None:
+    if user_id not in _ticket_open_history and len(_ticket_open_history) >= _TICKET_HISTORY_USER_CAP:
+        _ticket_open_history.pop(next(iter(_ticket_open_history)), None)
+    _ticket_open_history.setdefault(user_id, []).append(datetime.now(timezone.utc).timestamp())
+
+
+def is_user_blocked(user_id: int) -> bool:
+    return str(user_id) in ticket_spam_state.get("blocked_users", {})
+
+
+async def _blocked_user_check(interaction: discord.Interaction) -> bool:
+    if is_user_blocked(interaction.user.id):
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("*member blocked*", ephemeral=True)
+        except Exception:
+            pass
+        return False
+    return True
+
+
+async def _send_ticket_spam_flag(guild, user, title: str, description: str) -> None:
+    channel = bot.get_channel(TICKET_SPAM_FLAG_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(TICKET_SPAM_FLAG_CHANNEL_ID)
+        except Exception:
+            return
+    lines = [
+        f"<@{TICKET_SPAM_PING_USER_ID}> 🚩 **{title}**",
+        description,
+        f"User: {user.mention} ({user.id})",
+    ]
+    if guild is not None:
+        lines.append(f"Server: {getattr(guild, 'name', 'Unknown')}")
+    try:
+        await channel.send("\n".join(lines))
+    except Exception as e:
+        print(f"⚠️ Failed to send ticket spam flag: {e}")
+
+
+def _append_spam_log(state: dict, entry: dict) -> None:
+    logs = state.setdefault("logs", [])
+    logs.append(entry)
+    if len(logs) > TICKET_SPAM_LOG_CAP:
+        state["logs"] = logs[-TICKET_SPAM_LOG_CAP:]
+
+
+async def _block_ticket_spammer(interaction: discord.Interaction, state: dict) -> None:
+    user = interaction.user
+    uid = user.id
+    key = str(uid)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    state.setdefault("blocked_users", {})[key] = {
+        "blocked_at": now_iso, "user_id": uid, "user_name": str(user),
+        "reason": "Closed a ticket after the ticket-close spam cooldown",
+    }
+    _append_spam_log(state, {
+        "timestamp": now_iso, "case": "member_blocked",
+        "user_id": uid, "user_name": str(user),
+        "channel_id": getattr(interaction.channel, "id", None),
+        "channel_name": getattr(interaction.channel, "name", None),
+    })
+    async with _ticket_spam_lock:
+        await save_json(TICKET_SPAM_FILE, state)
+    try:
+        await rate_limited_call(
+            user.timeout, timedelta(seconds=TICKET_BLOCK_TIMEOUT),
+            reason="Ticket close spam after cooldown",
+        )
+    except Exception as e:
+        print(f"⚠️ Failed to timeout blocked user {uid}: {e}")
+    await log_mod_action(
+        "blocked", None, user,
+        reason="Closed a ticket after the ticket-close spam cooldown",
+        details={"ticket_spam": True, "timeout_seconds": TICKET_BLOCK_TIMEOUT},
+        guild=interaction.guild,
+    )
+    await _send_ticket_spam_flag(
+        interaction.guild, user,
+        "🚫 Member blocked — ticket close spam",
+        f"{user.mention} closed tickets again after the 1 hour cooldown. "
+        f"Bot commands are blocked and the member is timed out.",
+    )
+
+
+async def check_ticket_close_allowed(interaction: discord.Interaction) -> bool:
+    """Apply the ticket close spam rules. Return False when this close must stop."""
+    user = interaction.user
+    uid = user.id
+    key = str(uid)
+    state = ticket_spam_state
+    if key in state.get("blocked_users", {}):
+        await interaction.response.send_message("*member blocked*", ephemeral=True)
+        return False
+    now = datetime.now(timezone.utc).timestamp()
+    offender = state.get("close_offenders", {}).get(key)
+    if offender:
+        cooldown_until = float(offender.get("cooldown_until", 0))
+        if now < cooldown_until:
+            minutes = max(1, int(math.ceil((cooldown_until - now) / 60)))
+            await interaction.response.send_message(
+                f"❌ You cannot close tickets for {minutes} more minute(s).", ephemeral=True
+            )
+            return False
+        await _block_ticket_spammer(interaction, state)
+        await interaction.response.send_message("*member blocked*", ephemeral=True)
+        return False
+
+    times = [ts for ts in _ticket_close_history.get(uid, []) if now - ts < TICKET_CLOSE_WINDOW]
+    times.append(now)
+    if uid not in _ticket_close_history and len(_ticket_close_history) >= _TICKET_HISTORY_USER_CAP:
+        _ticket_close_history.pop(next(iter(_ticket_close_history)), None)
+    _ticket_close_history[uid] = times
+    if len(times) < TICKET_CLOSE_LIMIT:
+        return True
+
+    state.setdefault("close_offenders", {})[key] = {
+        "flagged_at": datetime.now(timezone.utc).isoformat(),
+        "cooldown_until": now + TICKET_CLOSE_COOLDOWN,
+        "user_id": uid, "user_name": str(user),
+        "closes_in_window": len(times),
+    }
+    _append_spam_log(state, {
+        "timestamp": datetime.now(timezone.utc).isoformat(), "case": "closing_blocked",
+        "user_id": uid, "user_name": str(user),
+        "channel_id": getattr(interaction.channel, "id", None),
+        "channel_name": getattr(interaction.channel, "name", None),
+        "closes_in_window": len(times),
+        "window_seconds": TICKET_CLOSE_WINDOW,
+        "cooldown_seconds": TICKET_CLOSE_COOLDOWN,
+    })
+    async with _ticket_spam_lock:
+        await save_json(TICKET_SPAM_FILE, state)
+    await _send_ticket_spam_flag(
+        interaction.guild, user,
+        "⚠️ Ticket close spam — closing blocked",
+        f"{user.mention} closed {len(times)} tickets within {TICKET_CLOSE_WINDOW} seconds. "
+        f"Ticket closing is blocked for {TICKET_CLOSE_COOLDOWN // 60} minutes.",
+    )
+    await interaction.response.send_message(
+        f"❌ You closed too many tickets. You cannot close tickets for "
+        f"{TICKET_CLOSE_COOLDOWN // 60} minutes.", ephemeral=True
+    )
+    return False
+
+
+bot.tree.interaction_check = _blocked_user_check
+
+
 # ============================================================================
 # TRAINING & EXAM CATEGORY HELPERS
 # ============================================================================
@@ -1092,7 +1579,7 @@ async def idle_auto_close(
     idle_tickets.pop(channel.id, None)
     async with _idle_state_lock:
         idle_state.pop(str(channel.id), None)
-        asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
+        _spawn_task(save_json(IDLE_STATE_FILE, idle_state))
 
     async with _tickets_lock:
         ticket = tickets_data.get(str(channel.id))
@@ -1279,7 +1766,7 @@ class UnmarkIdleConfirmView(discord.ui.View):
         entry = idle_tickets.pop(self.channel.id, None)
         async with _idle_state_lock:
             idle_state.pop(str(self.channel.id), None)
-            asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
+            _spawn_task(save_json(IDLE_STATE_FILE, idle_state))
         if not entry:
             await interaction.response.send_message("❌ Ticket is not idle.", ephemeral=True)
             return
@@ -1456,6 +1943,9 @@ class TicketControls(discord.ui.View):
         if not is_admin and not has_staff:
             await interaction.response.send_message("❌ Only staff members can close tickets.", ephemeral=True)
             return
+        if is_user_blocked(interaction.user.id):
+            await interaction.response.send_message("*member blocked*", ephemeral=True)
+            return
 
         async with _tickets_lock:
             ticket = tickets_data.get(str(interaction.channel.id))
@@ -1470,6 +1960,9 @@ class TicketControls(discord.ui.View):
             force_close_presses[ch_id] = fresh
 
             if len(fresh) >= 6:
+                if not await check_ticket_close_allowed(interaction):
+                    force_close_presses.pop(ch_id, None)
+                    return
                 await interaction.response.send_message("🔒 **Force closing ticket** (Admin override — 6 clicks)")
                 force_close_presses.pop(ch_id, None)
                 entry = idle_tickets.pop(ch_id, None)
@@ -1483,7 +1976,10 @@ class TicketControls(discord.ui.View):
                     ticket.update({"feedback": "Force closed by admin", "status": "force_closed",
                                     "closed_at": datetime.now(timezone.utc).isoformat()})
                     await save_json(TICKETS_FILE, tickets_data)
-                await record_ticket_closure(interaction.channel.id, "force_closed")
+                await record_ticket_closure(
+                    interaction.channel.id, "force_closed",
+                    interaction.user.id, str(interaction.user), "Force closed by admin",
+                )
                 if config.get("ticket_log_channel"):
                     await send_ticket_log(interaction.channel, "Force closed by admin", transcript_path)
                 try: os.remove(transcript_path)
@@ -1498,6 +1994,9 @@ class TicketControls(discord.ui.View):
                     f"🔒 **Force close:** {len(fresh)}/6 clicks "
                     f"(Press {6 - len(fresh)} more within 1 minute)", ephemeral=True
                 )
+            return
+
+        if not await check_ticket_close_allowed(interaction):
             return
 
         try:    creator = await interaction.guild.fetch_member(ticket["user_id"])
@@ -1518,6 +2017,9 @@ class TicketControls(discord.ui.View):
         has_staff = bool(sid and any(r.id == int(sid) for r in interaction.user.roles))
         if not is_admin and not has_staff:
             await interaction.response.send_message("❌ Only staff members can add users to tickets.", ephemeral=True)
+            return
+        if is_user_blocked(interaction.user.id):
+            await interaction.response.send_message("*member blocked*", ephemeral=True)
             return
         await interaction.response.send_modal(AddUserModal(interaction.channel))
 
@@ -1579,7 +2081,10 @@ class TicketFeedbackModal(discord.ui.Modal, title="Ticket Feedback"):
                 ticket.update({"feedback": self.feedback.value, "status": "closed",
                                "closed_at": datetime.now(timezone.utc).isoformat()})
                 await save_json(TICKETS_FILE, tickets_data)
-        await record_ticket_closure(self.channel.id, "closed")
+        await record_ticket_closure(
+            self.channel.id, "closed",
+            interaction.user.id, str(interaction.user), self.feedback.value,
+        )
 
         entry = idle_tickets.pop(self.channel.id, None)
         if entry: entry["task"].cancel()
@@ -1636,6 +2141,10 @@ class AddUserModal(discord.ui.Modal, title="Add User to Ticket"):
 async def create_ticket(interaction: discord.Interaction, purpose: str, additional_info: str = None) -> None:
     guild  = interaction.guild
     member = interaction.user
+    limit_msg = check_ticket_open_limit(member.id)
+    if limit_msg:
+        await interaction.response.send_message(limit_msg, ephemeral=True)
+        return
     await interaction.response.defer(ephemeral=True)
 
     category = guild.get_channel(config.get("ticket_category") or 0)
@@ -1672,8 +2181,10 @@ async def create_ticket(interaction: discord.Interaction, purpose: str, addition
             tickets_data[str(channel.id)] = {
                 "user_id": member.id, "purpose": purpose, "number": number,
                 "created_at": datetime.now(timezone.utc).isoformat(), "status": "open",
+                "first_staff_reply_at": None,
             }
             await save_json(TICKETS_FILE, tickets_data)
+    record_ticket_open(member.id)
     await record_ticket_creation(member.id, member.name, channel.id, channel.name, purpose, "support")
 
     desc = f"**Purpose:** {purpose}\n\n"
@@ -1690,6 +2201,10 @@ async def create_ticket(interaction: discord.Interaction, purpose: str, addition
 async def create_application(interaction: discord.Interaction, purpose: str, additional_info: str = None) -> None:
     guild  = interaction.guild
     member = interaction.user
+    limit_msg = check_ticket_open_limit(member.id)
+    if limit_msg:
+        await interaction.response.send_message(limit_msg, ephemeral=True)
+        return
     await interaction.response.defer(ephemeral=True)
 
     category = await _get_waiting_room_category(guild)
@@ -1727,9 +2242,11 @@ async def create_application(interaction: discord.Interaction, purpose: str, add
                 "status": "open",
                 "last_instructor_ping": None,
                 "mode": "training",
-                "stage": "waiting"
+                "stage": "waiting",
+                "first_staff_reply_at": None,
             }
             await save_json(TICKETS_FILE, tickets_data)
+    record_ticket_open(member.id)
     await record_ticket_creation(member.id, member.name, channel.id, channel.name, purpose, "training")
 
     desc = f"**Training Type:** {purpose}\n\n"
@@ -2304,6 +2821,7 @@ async def on_ready():
     print(f"✅ Bot ready: {bot.user}")
     for guild in bot.guilds:
         await init_server_archive(guild)
+        _invite_uses_cache.update(await _fetch_invite_uses(guild))
     # start() raises RuntimeError when a loop is already running (reconnect).
     for loop_task in (auto_archive_server, _cleanup_task, periodic_inactive_check,
                       flight_cache_cleanup, _flush_task, tor_end_check):
@@ -2343,6 +2861,16 @@ async def on_ready():
 @bot.event
 async def on_member_join(member: discord.Member):
     _invalidate_user_name_cache(member.id)
+    if is_user_blocked(member.id):
+        try:
+            await rate_limited_call(
+                member.timeout, timedelta(seconds=TICKET_BLOCK_TIMEOUT),
+                reason="Blocked member rejoined",
+            )
+        except Exception:
+            pass
+    invite_code = await _detect_join_invite(member.guild, member)
+    await record_member_join(member, invite_code, _join_risk_flags(member))
     print(f"🆕 {member.name} joined")
     member_count = len(member.guild.members)
 
@@ -2387,6 +2915,7 @@ async def on_member_join(member: discord.Member):
 async def on_message(message: discord.Message):
     await log_message_full(message)
     await log_to_server_archive(message)
+    await _mark_first_staff_reply(message)
 
     if message.author.bot:
         return
@@ -2472,7 +3001,7 @@ async def on_message(message: discord.Message):
                 entry = idle_tickets.pop(message.channel.id, None)
                 async with _idle_state_lock:
                     idle_state.pop(str(message.channel.id), None)
-                    asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
+                    _spawn_task(save_json(IDLE_STATE_FILE, idle_state))
                 if entry:
                     entry["task"].cancel()
                     embed = discord.Embed(
@@ -2532,6 +3061,13 @@ async def on_message(message: discord.Message):
 async def on_member_update(before: discord.Member, after: discord.Member):
     if before.name != after.name:
         _invalidate_user_name_cache(after.id)
+    before_role_ids = {r.id for r in getattr(before, "roles", [])}
+    after_role_ids  = {r.id for r in getattr(after, "roles", [])}
+    if before_role_ids != after_role_ids:
+        added   = [r.name for r in getattr(after, "roles", []) if r.id not in before_role_ids]
+        removed = [r.name for r in getattr(before, "roles", []) if r.id not in after_role_ids]
+        actor = await _find_role_change_actor(getattr(after, "guild", None), after)
+        await record_role_changes(after, added, removed, actor)
     if not before.premium_since and after.premium_since:
         br_id = config.get("boost_role")
         if br_id:
@@ -2554,6 +3090,8 @@ async def on_user_update(before: discord.User, after: discord.User):
 
 @bot.event
 async def on_member_remove(member: discord.Member):
+    kicked = await _was_member_kicked(getattr(member, "guild", None), member)
+    await record_member_leave(member, kicked)
     async with _tickets_lock:
         open_channels = [
             (member.guild.get_channel(int(cid)), td)
@@ -2571,7 +3109,7 @@ async def on_member_remove(member: discord.Member):
             color=discord.Color.orange(),
         )
         await channel.send(embed=embed)
-        asyncio.create_task(auto_close_ticket_after_delay(channel, member, 1800))
+        _spawn_task(auto_close_ticket_after_delay(channel, member, 1800))
 
 
 async def auto_close_ticket_after_delay(channel: discord.TextChannel, member: discord.Member, delay: int) -> None:
@@ -3003,7 +3541,7 @@ async def process_purchase(user: discord.Member, airline_id: str, item_id: str) 
             excess = len(shop_data["transactions"]) - MAX_SHOP_TRANSACTIONS
             old_entries = shop_data["transactions"][:excess]
             shop_data["transactions"] = shop_data["transactions"][excess:]
-            asyncio.create_task(_archive_old_transactions(old_entries))
+            _spawn_task(_archive_old_transactions(old_entries))
 
         await save_json(LEVELS_FILE, levels_data)
         await save_json(SHOP_DATA_FILE, shop_data)
@@ -3606,6 +4144,7 @@ async def ticket_config(interaction: discord.Interaction,
     if staff_role:  config["ticket_staff_role"]  = staff_role.id;  changed.append(f"Staff role → {staff_role.mention}")
     if changed:
         await asyncio.to_thread(_save_json_sync, CONFIG_FILE, config)
+        await log_config_change(interaction.user, "ticket_config", changed, interaction.guild)
         embed = discord.Embed(title="✅ Ticket Config Updated", description="\n".join(changed), color=discord.Color.green())
     else:
         lc = interaction.guild.get_channel(config.get("ticket_log_channel") or 0)
@@ -3641,6 +4180,7 @@ async def modconfig(interaction: discord.Interaction,
 
     if changed:
         await asyncio.to_thread(_save_json_sync, CONFIG_FILE, config)
+        await log_config_change(interaction.user, "modconfig", changed, interaction.guild)
         embed = discord.Embed(title="✅ Config Updated", description="\n".join(changed), color=discord.Color.green())
     else:
         lc = interaction.guild.get_channel(config.get("mod_log_channel") or 0)
@@ -3668,6 +4208,7 @@ async def welcomeconfig(interaction: discord.Interaction,
     if image_url: config["welcome_image_url"]       = image_url;   changed.append("Image URL updated")
     if changed:
         await asyncio.to_thread(_save_json_sync, CONFIG_FILE, config)
+        await log_config_change(interaction.user, "welcomeconfig", changed, interaction.guild)
         embed = discord.Embed(title="✅ Welcome Config Updated", description="\n".join(changed), color=discord.Color.green())
     else:
         wc  = interaction.guild.get_channel(config.get("simple_welcome_channel") or 0)
@@ -3727,6 +4268,7 @@ async def trainingconfig(
 
     if changed:
         await asyncio.to_thread(_save_json_sync, CONFIG_FILE, config)
+        await log_config_change(interaction.user, "trainingconfig", changed, interaction.guild)
         embed = discord.Embed(title="✅ Training Config Updated", description="\n".join(changed), color=discord.Color.green())
     else:
         def r(k): rl = interaction.guild.get_role(config.get(k) or 0); return rl.mention if rl else "Not set"
@@ -3828,13 +4370,44 @@ async def send_mod_log(guild: discord.Guild, action: str, moderator: discord.Mem
     lc = guild.get_channel(lcid)
     if not lc: return
     colours = {"warn": discord.Color.orange(), "kick": discord.Color.red(),
-                "ban":  discord.Color.dark_red(), "unban": discord.Color.green()}
+                "ban":  discord.Color.dark_red(), "unban": discord.Color.green(),
+                "timeout": discord.Color.dark_orange()}
     embed = discord.Embed(title=f"🔨 {action.upper()}", color=colours.get(action.lower(), discord.Color.blue()),
                           timestamp=datetime.now(timezone.utc))
     embed.add_field(name="User",      value=f"{target.mention} ({target.id})", inline=True)
     embed.add_field(name="Moderator", value=moderator.mention, inline=True)
     embed.add_field(name="Reason",    value=(reason or "No reason")[:1024], inline=False)
     await lc.send(embed=embed)
+
+
+@bot.tree.command(name="timeout", description="Timeout a user so they cannot send messages (Moderator only)")
+async def timeout_user(interaction: discord.Interaction, member: discord.Member,
+                       duration_minutes: app_commands.Range[int, 1, 40320],
+                       reason: str = "No reason"):
+    if not _is_moderator(interaction):
+        await interaction.response.send_message("❌ No permission.", ephemeral=True); return
+    if member.guild_permissions.administrator or _member_is_moderator(member):
+        await interaction.response.send_message("❌ Cannot timeout staff.", ephemeral=True); return
+    try:
+        await rate_limited_call(
+            member.timeout, timedelta(minutes=duration_minutes),
+            reason=f"{reason} | By: {interaction.user}",
+        )
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Error: {e}", ephemeral=True); return
+    await log_mod_action(
+        "timeout", interaction.user, member, reason,
+        details={"duration_minutes": duration_minutes},
+        guild=interaction.guild,
+    )
+    await send_mod_log(interaction.guild, "timeout", interaction.user, member,
+                       f"{reason} ({duration_minutes} min)")
+    embed = discord.Embed(
+        title="✅ User Timed Out",
+        description=f"{member.mention} timed out for {duration_minutes} minute(s).",
+        color=discord.Color.orange(),
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="warn", description="Warn a user (Moderator only)")
@@ -3868,6 +4441,7 @@ async def kick(interaction: discord.Interaction, member: discord.Member, reason:
     try: await member.send(f"👢 You were kicked from {interaction.guild.name}\nReason: {reason}")
     except: pass
     await rate_limited_call(member.kick, reason=f"{reason} | By: {interaction.user}")
+    await log_mod_action("kick", interaction.user, member, reason, guild=interaction.guild)
     await send_mod_log(interaction.guild, "kick", interaction.user, member, reason)
     embed = discord.Embed(title="✅ User Kicked", description=f"{member.mention} kicked.", color=discord.Color.red())
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -3883,6 +4457,8 @@ async def ban(interaction: discord.Interaction, member: discord.Member, reason: 
     try: await member.send(f"🔨 You were banned from {interaction.guild.name}\nReason: {reason}")
     except: pass
     await rate_limited_call(member.ban, reason=f"{reason} | By: {interaction.user}", delete_message_days=delete_days)
+    await log_mod_action("ban", interaction.user, member, reason,
+                         details={"delete_message_days": delete_days}, guild=interaction.guild)
     await send_mod_log(interaction.guild, "ban", interaction.user, member, reason)
     embed = discord.Embed(title="✅ User Banned", description=f"{member.mention} banned.", color=discord.Color.dark_red())
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -3898,6 +4474,7 @@ async def unban(interaction: discord.Interaction, user_id: str, reason: str = "N
         if user is None:
             raise ValueError("unknown user")
         await rate_limited_call(interaction.guild.unban, user, reason=f"{reason} | By: {interaction.user}")
+        await log_mod_action("unban", interaction.user, user, reason, guild=interaction.guild)
         await send_mod_log(interaction.guild, "unban", interaction.user, user, reason)
         embed = discord.Embed(title="✅ User Unbanned", description=f"{user.mention} unbanned.", color=discord.Color.green())
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -3937,6 +4514,57 @@ async def clearwarns(interaction: discord.Interaction, member: discord.Member):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+@bot.tree.command(name="modhistory", description="View moderation and member history for a user (restricted role only)")
+async def modhistory(interaction: discord.Interaction, member: discord.Member):
+    if not _can_view_mod_history(interaction.user):
+        await interaction.response.send_message("❌ No permission.", ephemeral=True); return
+    uid = str(member.id)
+    actions = [a for a in mod_actions_data.get("actions", []) if str(a.get("target_id")) == uid]
+    history = member_history_data.get(uid, {}) if isinstance(member_history_data.get(uid), dict) else {}
+    embed = discord.Embed(
+        title=f"Moderation history for {member.name}",
+        description=f"User: {member.mention} ({member.id})",
+        color=discord.Color.blurple(),
+    )
+    if actions:
+        lines = []
+        for a in actions[-10:]:
+            ts = str(a.get("timestamp", ""))[:16].replace("T", " ")
+            lines.append(
+                f"{ts} — **{a.get('action')}** by {a.get('moderator_name')}: {a.get('reason') or 'No reason'}"
+            )
+        embed.add_field(name="Actions", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(name="Actions", value="None", inline=False)
+    joins = history.get("joins", [])
+    leaves = history.get("leaves", [])
+    if joins:
+        last = joins[-1]
+        flags = ", ".join(last.get("risk_flags") or []) or "none"
+        embed.add_field(
+            name="Last join",
+            value=(f"{str(last.get('at', ''))[:16].replace('T', ' ')} UTC\n"
+                   f"Invite: {last.get('invite') or 'unknown'}\n"
+                   f"Account age: {last.get('account_age_days')} days\n"
+                   f"Risk flags: {flags}")[:1024],
+            inline=False,
+        )
+    if joins or leaves:
+        embed.add_field(name="Joins / leaves", value=f"{len(joins)} joins, {len(leaves)} leaves", inline=True)
+    role_changes = history.get("role_changes", [])
+    if role_changes:
+        lines = []
+        for rc in role_changes[-5:]:
+            ts = str(rc.get("at", ""))[:16].replace("T", " ")
+            parts = []
+            if rc.get("added"): parts.append("+" + ", ".join(rc["added"]))
+            if rc.get("removed"): parts.append("-" + ", ".join(rc["removed"]))
+            by = rc.get("actor_name") or "unknown"
+            lines.append(f"{ts} — {' '.join(parts)} (by {by})")
+        embed.add_field(name="Role changes", value="\n".join(lines)[:1024], inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 @bot.tree.command(name="swear_stats", description="Show profanity-filter statistics (Moderator only)")
 async def swear_stats(interaction: discord.Interaction):
     if not _is_moderator(interaction):
@@ -3971,7 +4599,8 @@ async def swear_stats(interaction: discord.Interaction):
 # SLASH COMMANDS — Close tickets
 # ============================================================================
 
-async def _do_close_training(channel: discord.TextChannel, closer_name: str, closer_mention: str, guild: discord.Guild) -> None:
+async def _do_close_training(channel: discord.TextChannel, closer_name: str, closer_mention: str,
+                             guild: discord.Guild, closer_id: int | None = None) -> None:
     async with _tickets_lock:
         training = tickets_data.get(str(channel.id))
     if not training:
@@ -3985,7 +4614,10 @@ async def _do_close_training(channel: discord.TextChannel, closer_name: str, clo
         training.update({"feedback": f"Closed by staff ({closer_name})",
                          "status": "staff_closed", "closed_at": datetime.now(timezone.utc).isoformat()})
         await save_json(TICKETS_FILE, tickets_data)
-    await record_ticket_closure(channel.id, "staff_closed")
+    await record_ticket_closure(
+        channel.id, "staff_closed", closer_id, closer_name,
+        f"Closed by staff ({closer_name})",
+    )
 
     t = training_reminder_tasks.pop(channel.id, None)
     if t: t.cancel()
@@ -4020,6 +4652,8 @@ async def closesupportticket(interaction: discord.Interaction, ticket_number: in
         ticket = tickets_data.get(str(ch.id))
     if not ticket:
         await interaction.response.send_message(f"❌ {ch.mention} is not a valid ticket.", ephemeral=True); return
+    if not await check_ticket_close_allowed(interaction):
+        return
 
     await interaction.response.send_message(f"🔒 Closing {ch.mention}...", ephemeral=True)
     embed = discord.Embed(title="🔒 Ticket Closed by Staff",
@@ -4030,12 +4664,15 @@ async def closesupportticket(interaction: discord.Interaction, ticket_number: in
         ticket.update({"feedback": f"Closed by staff ({interaction.user.name})",
                        "status": "staff_closed", "closed_at": datetime.now(timezone.utc).isoformat()})
         await save_json(TICKETS_FILE, tickets_data)
-    await record_ticket_closure(ch.id, "staff_closed")
+    await record_ticket_closure(
+        ch.id, "staff_closed",
+        interaction.user.id, str(interaction.user), f"Closed by staff ({interaction.user.name})",
+    )
 
     entry = idle_tickets.pop(ch.id, None)
     async with _idle_state_lock:
         idle_state.pop(str(ch.id), None)
-        asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
+        _spawn_task(save_json(IDLE_STATE_FILE, idle_state))
     if entry: entry["task"].cancel()
     reminder = training_reminder_tasks.pop(ch.id, None)
     if reminder: reminder.cancel()
@@ -4065,9 +4702,12 @@ async def closetraining(interaction: discord.Interaction, training_number: int):
     async with _tickets_lock:
         if not tickets_data.get(str(ch.id)):
             await interaction.response.send_message(f"❌ {ch.mention} is not a valid training.", ephemeral=True); return
+    if not await check_ticket_close_allowed(interaction):
+        return
 
     await interaction.response.send_message(f"🔒 Closing {ch.mention}...", ephemeral=True)
-    await _do_close_training(ch, interaction.user.name, interaction.user.mention, interaction.guild)
+    await _do_close_training(ch, interaction.user.name, interaction.user.mention,
+                              interaction.guild, closer_id=interaction.user.id)
 
 
 # ============================================================================
@@ -4116,7 +4756,7 @@ async def markidle(
             "creator_id":     ticket["user_id"],
             "duration_hours": duration_hours,
         }
-        asyncio.create_task(save_json(IDLE_STATE_FILE, idle_state))
+        _spawn_task(save_json(IDLE_STATE_FILE, idle_state))
 
     task = asyncio.create_task(idle_auto_close(
         interaction.channel, interaction.user, creator,
