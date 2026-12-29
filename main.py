@@ -941,6 +941,12 @@ async def _cleanup_task():
         ]
         for uid in stale_open_users:
             _ticket_open_history.pop(uid, None)
+        stale_close_users = [
+            uid for uid, times in _ticket_close_history.items()
+            if not any(now - ts < TICKET_CLOSE_WINDOW for ts in times)
+        ]
+        for uid in stale_close_users:
+            _ticket_close_history.pop(uid, None)
     except Exception as e:
         print(f"⚠️ Cleanup task error: {e}")
 
@@ -1296,10 +1302,15 @@ async def _mark_first_staff_reply(message) -> None:
         return
     ts = datetime.now(timezone.utc).isoformat()
     channel_id = getattr(message.channel, "id", None)
+    marked = False
     async with _tickets_lock:
         ticket = tickets_data.get(str(channel_id))
         if ticket and ticket.get("status") == "open" and not ticket.get("first_staff_reply_at"):
             ticket["first_staff_reply_at"] = ts
+            marked = True
+            await save_json(TICKETS_FILE, tickets_data)
+    if not marked:
+        return
     async with _user_tickets_lock:
         for udata in user_tickets_data.values():
             record = udata.get("tickets", {}).get(str(channel_id))
