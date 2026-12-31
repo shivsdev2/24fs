@@ -467,10 +467,16 @@ async def flush_message_logs() -> None:
     global _message_logs_dirty
     if not _message_logs_dirty or _shutdown_flag:
         return
-    _message_logs_dirty = False
     async with _message_logs_lock:
+        if not _message_logs_dirty:
+            return
         snapshot = {"messages": list(message_logs["messages"])}
+        _message_logs_dirty = False
+    try:
         await save_json(MESSAGE_LOG_FILE, snapshot)
+    except Exception:
+        _message_logs_dirty = True
+        raise
 
 
 async def log_message_full(msg: discord.Message) -> None:
@@ -622,10 +628,16 @@ async def flush_levels() -> None:
     global _levels_dirty
     if not _levels_dirty or _shutdown_flag:
         return
-    _levels_dirty = False
     async with _levels_lock:
+        if not _levels_dirty:
+            return
         snapshot = {uid: dict(d) for uid, d in levels_data.items()}
+        _levels_dirty = False
+    try:
         await save_json(LEVELS_FILE, snapshot)
+    except Exception:
+        _levels_dirty = True
+        raise
 
 
 def _mark_tickets_dirty() -> None:
@@ -899,8 +911,14 @@ async def shutdown_handler():
     sys.exit(0)
 
 
+_shutdown_task: asyncio.Task | None = None
+
+
 def signal_handler(sig, frame):
-    asyncio.create_task(shutdown_handler())
+    global _shutdown_task
+    # Keep a strong reference so the task cannot be dropped before it saves data.
+    if _shutdown_task is None or _shutdown_task.done():
+        _shutdown_task = asyncio.create_task(shutdown_handler())
 
 
 signal.signal(signal.SIGINT, signal_handler)
@@ -1187,6 +1205,7 @@ async def _detect_join_invite(guild, member) -> str | None:
         if count > _invite_uses_cache.get(code, 0):
             used = code
             break
+    _invite_uses_cache.clear()
     _invite_uses_cache.update(current)
     return used
 
@@ -1671,7 +1690,8 @@ async def _send_training_welcome(channel: discord.TextChannel, trainee_id: int) 
     except Exception:
         pass
     finally:
-        training_welcome_tasks.pop(channel.id, None)
+        if training_welcome_tasks.get(channel.id) is asyncio.current_task():
+            training_welcome_tasks.pop(channel.id, None)
 
 
 async def check_training_response(channel: discord.TextChannel, instructor_roles: list) -> None:
@@ -1679,45 +1699,45 @@ async def check_training_response(channel: discord.TextChannel, instructor_roles
         await asyncio.sleep(86_400)
     except asyncio.CancelledError:
         return
-
-    async with _tickets_lock:
-        ticket = tickets_data.get(str(channel.id))
-    if not ticket or ticket.get("status") != "open":
-        training_reminder_tasks.pop(channel.id, None)
-        return
-
-    last_ping_time    = datetime.fromisoformat(ticket.get("last_instructor_ping", ticket["created_at"]))
-    instructor_role_ids = [
-        v for k in ("training_department_role", "flight_trainer_role",
-                     "atc_trainer_role", "ground_crew_trainer_role")
-        if (v := config.get(k))
-    ]
-
-    has_response = False
     try:
-        async for msg in channel.history(limit=100, after=last_ping_time):
-            if any(any(r.id == rid for r in getattr(msg.author, "roles", [])) for rid in instructor_role_ids):
-                has_response = True
-                break
-    except Exception:
-        pass
-
-    if not has_response and instructor_roles:
-        ping_text = " ".join(r.mention for r in instructor_roles)
-        embed = discord.Embed(
-            title="⏰ Training Request Reminder",
-            description=f"{ping_text} - This training request needs attention!",
-            color=discord.Color.orange(),
-        )
-        await channel.send(embed=embed)
         async with _tickets_lock:
-            ticket["last_instructor_ping"] = datetime.now(timezone.utc).isoformat()
-            await save_json(TICKETS_FILE, tickets_data)
-        training_reminder_tasks[channel.id] = asyncio.create_task(
-            check_training_response(channel, instructor_roles)
-        )
-    else:
-        training_reminder_tasks.pop(channel.id, None)
+            ticket = tickets_data.get(str(channel.id))
+        if not ticket or ticket.get("status") != "open":
+            return
+
+        last_ping_time    = datetime.fromisoformat(ticket.get("last_instructor_ping", ticket["created_at"]))
+        instructor_role_ids = [
+            v for k in ("training_department_role", "flight_trainer_role",
+                         "atc_trainer_role", "ground_crew_trainer_role")
+            if (v := config.get(k))
+        ]
+
+        has_response = False
+        try:
+            async for msg in channel.history(limit=100, after=last_ping_time):
+                if any(any(r.id == rid for r in getattr(msg.author, "roles", [])) for rid in instructor_role_ids):
+                    has_response = True
+                    break
+        except Exception:
+            pass
+
+        if not has_response and instructor_roles:
+            ping_text = " ".join(r.mention for r in instructor_roles)
+            embed = discord.Embed(
+                title="⏰ Training Request Reminder",
+                description=f"{ping_text} - This training request needs attention!",
+                color=discord.Color.orange(),
+            )
+            await channel.send(embed=embed)
+            async with _tickets_lock:
+                ticket["last_instructor_ping"] = datetime.now(timezone.utc).isoformat()
+                await save_json(TICKETS_FILE, tickets_data)
+            training_reminder_tasks[channel.id] = asyncio.create_task(
+                check_training_response(channel, instructor_roles)
+            )
+    finally:
+        if training_reminder_tasks.get(channel.id) is asyncio.current_task():
+            training_reminder_tasks.pop(channel.id, None)
 
 
 async def _clear_idle_state(channel_id: int) -> None:
@@ -2832,7 +2852,9 @@ async def on_ready():
     print(f"✅ Bot ready: {bot.user}")
     for guild in bot.guilds:
         await init_server_archive(guild)
-        _invite_uses_cache.update(await _fetch_invite_uses(guild))
+        current_invites = await _fetch_invite_uses(guild)
+        _invite_uses_cache.clear()
+        _invite_uses_cache.update(current_invites)
     # start() raises RuntimeError when a loop is already running (reconnect).
     for loop_task in (auto_archive_server, _cleanup_task, periodic_inactive_check,
                       flight_cache_cleanup, _flush_task, tor_end_check):
@@ -3222,7 +3244,8 @@ async def flush_archive_logs() -> None:
     if failed:
         async with _archive_lock:
             for path, lines in failed.items():
-                _archive_pending.setdefault(path, []).extend(lines)
+                # Put the failed lines before newer buffered lines to keep order.
+                _archive_pending[path] = lines + _archive_pending.get(path, [])
 
 
 def _sanitize_name(name: str) -> str:
